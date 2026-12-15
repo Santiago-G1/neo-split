@@ -339,6 +339,8 @@ class SplitEngine:
                                                ctypes.c_void_p]
         L.solo_split_set_image.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         L.solo_split_clear_image.argtypes = [ctypes.c_void_p]
+        L.solo_split_set_salt.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong]
+        L.solo_split_clear_salt.argtypes = [ctypes.c_void_p]
         self.out = (ctypes.c_int * 64)()
         self.can_share = False
         self.can_handover = False
@@ -369,6 +371,12 @@ class SplitEngine:
 
     def clear_image(self):
         self.L.solo_split_clear_image(self.h)
+
+    def set_salt(self, hi, lo):
+        self.L.solo_split_set_salt(self.h, hi, lo)
+
+    def clear_salt(self):
+        self.L.solo_split_clear_salt(self.h)
 
     def request(self, stop, budget, mark):
         s = sorted(t for t in stop if t >= 0)
@@ -573,19 +581,33 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         t0 = time.time()
         if p.get("_progress"):
             client.progress = p["_progress"](t0)
+        ENGINE.clear_image()
         if p.get("_img"):
-            ENGINE.clear_image()
             for im in p["_img"]:
                 ENGINE.set_image(im["pos"], im["n"], im["rows"])
+            salt = p.get("_img_salt")
+            if salt:
+                ENGINE.set_salt(*salt)
+            else:
+                ENGINE.clear_salt()
+        else:
+            ENGINE.clear_salt()
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         client.progress = None
         while first == -3:
             client.check()
             ENGINE.cancel(False)  # meant for an earlier request; what was read is kept
+            ENGINE.clear_image()
             if p.get("_img"):
-                ENGINE.clear_image()
                 for im in p["_img"]:
                     ENGINE.set_image(im["pos"], im["n"], im["rows"])
+                salt = p.get("_img_salt")
+                if salt:
+                    ENGINE.set_salt(*salt)
+                else:
+                    ENGINE.clear_salt()
+            else:
+                ENGINE.clear_salt()
             first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         if first < 0:
             raise EngineError("reading the prompt failed (see the server log)")
@@ -797,9 +819,16 @@ def inject_images(p, ids):
     marks = [i for i, t in enumerate(ids) if t == IMG_TOK]
     if len(marks) != len(parts):
         raise RequestError(f"vision: the prompt has {len(marks)} image markers for {len(parts)} image parts")
+    raws = [image_bytes(part) for part in parts]
+    salt = hashlib.blake2b(digest_size=16)
+    for data in raws:
+        salt.update(len(data).to_bytes(8, "little"))
+        salt.update(data)
+    dg = salt.digest()
+    p["_img_salt"] = (int.from_bytes(dg[:8], "little"), int.from_bytes(dg[8:], "little"))
     out, imgs, prev = [], [], 0
-    for part, at in zip(parts, marks):
-        rows, n_tok = vision_rows(WORKER.engine, image_bytes(part))
+    for data, at in zip(raws, marks):
+        rows, n_tok = vision_rows(WORKER.engine, data)
         out += ids[prev:at]
         imgs.append({"pos": len(out), "n": n_tok, "rows": rows})
         out += [IMG_TOK] * n_tok

@@ -125,6 +125,10 @@ public:
     void resume_seq(const std::vector<int>& pages, int pos, const int* tokens, bool taken);
     size_t kv_host_bytes() const;  // system memory the older K/V of a full context takes (0: no streaming)
     size_t page_count() const;  // pages the running sequence holds
+    bool kv_streaming() const;
+    size_t kv_token_bytes() const;  // K+V bytes of one token across this stage's attention layers
+    void kv_save_rows(int pos0, int n, void* host);       // copy K/V rows [pos0, pos0+n) for prompt snapshots
+    void kv_load_rows(int pos0, int n, const void* host);
     // The store this model uses. With ModelOptions::store it is the shared one; the sizes are checked here, so that a
     // model never hands pages to a store that would hand them to another model of a different size.
     std::shared_ptr<SlabStore> store;

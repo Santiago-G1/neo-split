@@ -6,6 +6,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <condition_variable>
 #include <cstdio>
@@ -25,6 +26,56 @@ static inline uint64_t h3(int a, int b, int c) {
     return x;
 }
 
+struct Hash128 { uint64_t a, b; };
+static const uint64_t HASH_A0 = 0x6a09e667f3bcc909ull, HASH_B0 = 0xbb67ae8584caa73bull;
+
+static inline uint64_t hash_mix(uint64_t z) {
+    z ^= z >> 30;
+    z *= 0xbf58476d1ce4e5b9ull;
+    z ^= z >> 27;
+    z *= 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static inline void hash_event(Hash128& h, uint64_t tag, uint64_t v) {
+    h.a = hash_mix(h.a ^ (v + tag * 0x9E3779B97F4A7C15ull));
+    h.b = hash_mix(h.b ^ (v + tag * 0xC2B2AE3D27D4EB4Full));
+}
+
+struct SplitImg { size_t pos, n; };
+
+struct KVChunk { int pos; std::vector<uint8_t> data; };
+struct SnapKV {
+    std::vector<uint8_t> valid;  // one bit per context position: row still valid in the device K/V cache
+    std::vector<KVChunk> chunks; // host copies of rows overwritten since the snapshot was saved
+    size_t bytes = 0;
+    void drop() { valid.clear(); chunks.clear(); bytes = 0; }
+};
+
+static inline bool kv_bit(const std::vector<uint8_t>& v, size_t p) {
+    return (p >> 3) < v.size() && ((v[p >> 3] >> (p & 7)) & 1) != 0;
+}
+static inline void kv_set_bit(std::vector<uint8_t>& v, size_t p, bool on) {
+    if ((p >> 3) >= v.size()) return;
+    uint8_t& b = v[p >> 3];
+    if (on) b |= (uint8_t)(1u << (p & 7)); else b &= (uint8_t)~(1u << (p & 7));
+}
+
+// One token of the chained 128-bit prompt hash: image spans carry a block header and the request salt.
+static inline void hash_token(Hash128& h, size_t p, int tok, const std::vector<SplitImg>& spans,
+                              bool salt_valid, uint64_t salt_hi, uint64_t salt_lo) {
+    for (const auto& s : spans)
+        if (p == s.pos) {
+            hash_event(h, 3, s.n);
+            if (salt_valid) { hash_event(h, 4, salt_hi); hash_event(h, 5, salt_lo); }
+            else hash_event(h, 6, 0);
+        }
+    bool in = false;
+    for (const auto& s : spans)
+        if (p >= s.pos && p < s.pos + s.n) { in = true; break; }
+    hash_event(h, in ? 2 : 1, (uint32_t)tok);
+}
+
 struct SplitCtx {
     std::unique_ptr<Model> a, b;
     // Lookup drafting (the same proposal the single-card Generator makes): find an earlier occurrence of the
@@ -39,6 +90,25 @@ struct SplitCtx {
     float* rbuf = nullptr;  // pinned copy of A's residual for the token being processed
     bool a_spec = false;
     int a_spec_tok = -1;
+    // Prompt-boundary state snapshots of both stages. Content-addressed by a chained 128-bit hash of the
+    // prefix (tokens, image spans and request salt); positional fallback stays available with SOLO_SNAP_HASH=0.
+    int snap_n = 0, snap_next = 0;
+    bool snap_hash = true;
+    std::vector<size_t> snap_pos;
+    std::vector<uint8_t*> snap_a, snap_b;
+    std::vector<Hash128> snap_h;
+    std::vector<uint8_t> snap_img;
+    std::vector<uint64_t> snap_ts;
+    uint64_t snap_clock = 0;
+    Hash128 seq_h;
+    std::vector<SplitImg> img_spans;
+    uint64_t salt_hi = 0, salt_lo = 0;
+    bool salt_valid = false;
+    // K/V rows of prompt snapshots: only rows overwritten after the snapshot are copied to host RAM.
+    bool snap_kv = false;
+    size_t kv_bits = 0, kv_token_a = 0, kv_token_b = 0, kv_budget = 0;
+    std::vector<SnapKV> kv_a, kv_b;
+    std::unique_ptr<std::atomic<uint8_t>[]> kv_ok;
     long long spec_try = 0, spec_hit = 0;
     // MTP drafting: the last stage carries the MTP block (SOLO_SPLIT_MTP=1); the draft chain uses its
     // logits exactly like the single-card Generator does.
@@ -99,11 +169,127 @@ struct SplitCtx {
     std::unique_ptr<Vision> vis;  // the projector of the first stage, opened on first use
 };
 
+static void kv_mark_dead(SplitCtx* c, bool stage_a, int slot) {
+    c->kv_ok[slot].store(0, std::memory_order_relaxed);
+    auto& kvs = stage_a ? c->kv_a : c->kv_b;
+    kvs[slot].drop();
+}
+
+static void kv_append(SnapKV& kv, int pos, const uint8_t* data, int n, size_t rb) {
+    const size_t add = (size_t)n * rb;
+    if (!kv.chunks.empty()) {
+        KVChunk& last = kv.chunks.back();
+        if ((size_t)last.pos + last.data.size() / rb == (size_t)pos) {
+            last.data.insert(last.data.end(), data, data + add);
+            kv.bytes += add;
+            return;
+        }
+    }
+    kv.chunks.push_back({pos, std::vector<uint8_t>(data, data + add)});
+    kv.bytes += add;
+}
+
+// Before a stage writes K/V rows [pos0, pos0+n), copy rows that live snapshots still need into their host backups.
+static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n) {
+    if (!c->snap_kv || c->snap_n <= 0 || n <= 0 || pos0 < 0) return;
+    Model* m = stage_a ? c->a.get() : c->b.get();
+    auto& kvs = stage_a ? c->kv_a : c->kv_b;
+    const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
+    if (!rb) return;
+    const size_t a0 = (size_t)pos0, b0 = a0 + (size_t)n;
+    if (n == 1) {
+        std::vector<int> need;
+        for (int i = 0; i < c->snap_n; ++i) {
+            if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
+            if (c->snap_pos[i] == (size_t)-1 || c->snap_pos[i] <= a0) continue;
+            if (kv_bit(kvs[i].valid, a0)) need.push_back(i);
+        }
+        bool any = false;
+        for (int i : need) if (kvs[i].bytes + rb <= c->kv_budget) { any = true; break; }
+        if (!any) { for (int i : need) kv_mark_dead(c, stage_a, i); return; }
+        std::vector<uint8_t> tmp(rb);
+        m->kv_save_rows((int)a0, 1, tmp.data());
+        for (int i : need) {
+            if (kvs[i].bytes + rb > c->kv_budget) { kv_mark_dead(c, stage_a, i); continue; }
+            kv_append(kvs[i], (int)a0, tmp.data(), 1, rb);
+            kv_set_bit(kvs[i].valid, a0, false);
+        }
+        return;
+    }
+    for (int i = 0; i < c->snap_n; ++i) {
+        if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
+        const size_t sp = c->snap_pos[i];
+        if (sp == (size_t)-1 || sp <= a0) continue;
+        const size_t end = std::min(b0, sp);
+        size_t p = a0;
+        while (p < end) {
+            if (!kv_bit(kvs[i].valid, p)) { ++p; continue; }
+            size_t r = p + 1;
+            while (r < end && kv_bit(kvs[i].valid, r)) ++r;
+            const size_t len = r - p, add = len * rb;
+            if (kvs[i].bytes + add > c->kv_budget) { kv_mark_dead(c, stage_a, i); break; }
+            std::vector<uint8_t> tmp(add);
+            m->kv_save_rows((int)p, (int)len, tmp.data());
+            kv_append(kvs[i], (int)p, tmp.data(), (int)len, rb);
+            for (size_t q = p; q < r; ++q) kv_set_bit(kvs[i].valid, q, false);
+            p = r;
+        }
+    }
+}
+
+static void kv_restore(SplitCtx* c, bool stage_a, int slot) {
+    if (!c->snap_kv) return;
+    Model* m = stage_a ? c->a.get() : c->b.get();
+    auto& kv = (stage_a ? c->kv_a : c->kv_b)[slot];
+    const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
+    if (!rb) return;
+    for (size_t ci = 0; ci < kv.chunks.size(); ++ci) {
+        KVChunk& ch = kv.chunks[ci];
+        const int n = (int)(ch.data.size() / rb);
+        if (n <= 0) continue;
+        kv_before_write(c, stage_a, ch.pos, n);
+        m->kv_load_rows(ch.pos, n, ch.data.data());
+    }
+    const size_t sp = c->snap_pos[slot];
+    if (kv.valid.size() < (c->kv_bits + 7) / 8) kv.valid.assign((c->kv_bits + 7) / 8, 0);
+    for (size_t p = 0; p < sp; ++p) kv_set_bit(kv.valid, p, true);
+    kv.chunks.clear();
+    kv.bytes = 0;
+}
+
+static void kv_save_snapshot(SplitCtx* c, int slot, size_t n) {
+    if (!c->snap_kv) return;
+    const size_t bytes = (c->kv_bits + 7) / 8;
+    for (int st = 0; st < 2; ++st) {
+        SnapKV& kv = (st == 0 ? c->kv_a : c->kv_b)[slot];
+        kv.chunks.clear();
+        kv.bytes = 0;
+        kv.valid.assign(bytes, 0);
+        for (size_t p = 0; p < n; ++p) kv_set_bit(kv.valid, p, true);
+    }
+    c->kv_ok[slot].store(1, std::memory_order_relaxed);
+}
+
+static void kv_prune_dead(SplitCtx* c) {
+    if (!c->snap_kv) return;
+    for (int i = 0; i < c->snap_n; ++i)
+        if (c->snap_pos[i] != (size_t)-1 && c->kv_ok[i].load(std::memory_order_relaxed) == 0) {
+            c->snap_pos[i] = (size_t)-1;
+            c->kv_a[i].drop();
+            c->kv_b[i].drop();
+        }
+}
+
 extern "C" {
 
 void* solo_split_open(const char* path, int ctx, int batch, int split) {
     try {
         auto c = std::make_unique<SplitCtx>();
+        c->seq_h = {HASH_A0, HASH_B0};
+        {
+            const char* sh = getenv("SOLO_SNAP_HASH");
+            c->snap_hash = !(sh && atoi(sh) == 0);
+        }
         ModelOptions oa;
         oa.device = 0;
         oa.max_ctx = ctx;
@@ -131,6 +317,50 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
             CK(cudaMalloc(&c->astate, c->a->state_bytes()));
             CK(cudaMallocHost(&c->rbuf, (size_t)c->hc * 4));
             fprintf(stderr, "solo_split: pipeline speculation on, A state %.1f MB\n", c->a->state_bytes() / 1e6);
+        }
+        {  // prompt snapshots for prefix reuse after a divergent prompt (SOLO_SPLIT_SNAP=0 disables)
+            const char* se = getenv("SOLO_SPLIT_SNAP");
+            const char* sn = getenv("SOLO_SPLIT_SNAP_N");
+            int slots = sn ? atoi(sn) : 32;  // llama.cpp keeps 32 checkpoints per slot; same here
+            if (slots > 64) slots = 64;
+            c->snap_n = (!se || atoi(se) != 0) && !c->mtp && slots > 0 ? slots : 0;
+            if (c->snap_n > 0) {
+                const size_t za = c->a->state_bytes(), zb = c->b->state_bytes();
+                c->snap_pos.assign(c->snap_n, (size_t)-1);
+                c->snap_a.assign(c->snap_n, nullptr);
+                c->snap_b.assign(c->snap_n, nullptr);
+                c->snap_h.assign(c->snap_n, Hash128{0, 0});
+                c->snap_img.assign(c->snap_n, 0);
+                c->snap_ts.assign(c->snap_n, 0);
+                c->a->activate();
+                for (int i = 0; i < c->snap_n; ++i) CK(cudaMalloc(&c->snap_a[i], za));
+                c->b->activate();
+                for (int i = 0; i < c->snap_n; ++i) CK(cudaMalloc(&c->snap_b[i], zb));
+                fprintf(stderr, "solo_split: %d prompt snapshots, A %.1f MB + B %.1f MB each\n",
+                        c->snap_n, za / 1e6, zb / 1e6);
+            }
+        }
+        if (c->snap_n > 0) {
+            const bool streaming = c->a->kv_streaming() || c->b->kv_streaming();
+            if (streaming && c->snap_hash) {
+                c->snap_hash = false;
+                fprintf(stderr, "solo_split: K/V streaming, content-addressed snapshots disabled\n");
+            }
+            c->snap_kv = c->snap_hash && !streaming;
+            if (c->snap_kv) {
+                c->kv_bits = (size_t)c->a->opt.max_ctx;
+                c->kv_token_a = c->a->kv_token_bytes();
+                c->kv_token_b = c->b->kv_token_bytes();
+                int mb = env_int("SOLO_SNAP_KV_MB", 512);
+                if (mb < 1) mb = 1;
+                c->kv_budget = (size_t)mb << 20;
+                c->kv_a.resize(c->snap_n);
+                c->kv_b.resize(c->snap_n);
+                c->kv_ok.reset(new std::atomic<uint8_t>[c->snap_n]);
+                for (int i = 0; i < c->snap_n; ++i) c->kv_ok[i].store(0, std::memory_order_relaxed);
+                fprintf(stderr, "solo_split: K/V snapshot backup budget %d MB/stage, %.0f + %.0f bytes/token\n",
+                        mb, c->kv_token_a / 1e3, c->kv_token_b / 1e3);
+            }
         }
         c->batch = c->b->opt.max_batch;
         CK(cudaMallocHost(&c->pbuf[0], (size_t)c->batch * c->hc * 4));
@@ -163,18 +393,108 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->a->load_state_dev(c->astate);
             c->a_spec = false;
         }
+        const size_t n_prompt = (size_t)n;
+        const size_t L = c->seq.size();
+        const bool cur_has_img = !c->img_spans.empty();
         size_t k = 0;
-        while (k < (size_t)n && k < c->seq.size() && toks[k] == c->seq[k]) ++k;
-        if (k != c->seq.size() || k > (size_t)n) {  // the prompt does not extend what the cards hold: start over
+        while (k < n_prompt && k < L && toks[k] == c->seq[k]) ++k;
+        const bool token_seq_ok = (k == L);
+        const bool hash_ok = c->snap_hash && (!cur_has_img || c->salt_valid);
+        bool cur_hash_ok = false;
+        int best_slot = -1;
+        size_t best_pos = 0;
+        uint64_t best_ts = 0;
+        if (hash_ok) {
+            std::vector<size_t> cpos;
+            std::vector<int> cslot;
+            if (token_seq_ok) cpos.push_back(L);
+            for (int i = 0; i < c->snap_n; ++i) {
+                if (c->snap_pos[i] == (size_t)-1 || c->snap_pos[i] > n_prompt) continue;
+                if (c->snap_kv && c->kv_ok[i].load(std::memory_order_relaxed) == 0) continue;
+                if (cur_has_img && !c->snap_img[i]) continue;
+                if (!cur_has_img && c->snap_img[i]) continue;
+                cslot.push_back(i);
+                cpos.push_back(c->snap_pos[i]);
+            }
+            if (!cpos.empty()) {
+                std::sort(cpos.begin(), cpos.end());
+                cpos.erase(std::unique(cpos.begin(), cpos.end()), cpos.end());
+                std::vector<Hash128> hashes(cpos.size());
+                Hash128 h = {HASH_A0, HASH_B0};
+                size_t next = 0;
+                const size_t maxp = cpos.back();
+                for (size_t p = 0; p <= maxp; ++p) {
+                    while (next < cpos.size() && cpos[next] == p) { hashes[next] = h; ++next; }
+                    if (p == maxp) break;
+                    hash_token(h, p, toks[p], c->img_spans, c->salt_valid, c->salt_hi, c->salt_lo);
+                }
+                auto h_at = [&](size_t pos) -> const Hash128& {
+                    auto it = std::lower_bound(cpos.begin(), cpos.end(), pos);
+                    return hashes[(size_t)(it - cpos.begin())];
+                };
+                if (token_seq_ok) {
+                    const Hash128& hl = h_at(L);
+                    cur_hash_ok = (hl.a == c->seq_h.a && hl.b == c->seq_h.b);
+                }
+                for (int i : cslot) {
+                    const Hash128& hs = h_at(c->snap_pos[i]);
+                    if (hs.a != c->snap_h[i].a || hs.b != c->snap_h[i].b) continue;
+                    if (best_slot < 0 || c->snap_pos[i] > best_pos ||
+                        (c->snap_pos[i] == best_pos && c->snap_ts[i] > best_ts)) {
+                        best_slot = i;
+                        best_pos = c->snap_pos[i];
+                        best_ts = c->snap_ts[i];
+                    }
+                }
+            }
+        }
+        auto reset_seq = [&]() {
             c->a->activate();
             c->a->reset();
             c->b->activate();
             c->b->reset();
+            if (c->mtp) c->b->mtp_reset();
             c->seq.clear();
             c->idx3.clear();
             c->indexed = 0;
+            c->seq_h = {HASH_A0, HASH_B0};
+        };
+        auto load_snap = [&](int slot) {
+            c->a->activate();
+            kv_restore(c, true, slot);
+            c->a->load_state_dev(c->snap_a[slot]);
             c->b->activate();
-            if (c->mtp) c->b->mtp_reset();
+            kv_restore(c, false, slot);
+            c->b->load_state_dev(c->snap_b[slot]);
+            c->seq.resize(c->snap_pos[slot]);
+            c->idx3.clear();
+            c->indexed = 0;
+            c->seq_h = c->snap_h[slot];
+        };
+        if (!c->snap_hash) {
+            if (k != L) {  // old positional fallback: newest snapshot at or before the common prefix
+                size_t best = 0;
+                int bs = -1;
+                for (int i = 0; i < c->snap_n; ++i)
+                    if (c->snap_pos[i] != (size_t)-1 && c->snap_pos[i] <= k && c->snap_pos[i] > best &&
+                        !(c->snap_kv && c->kv_ok[i].load(std::memory_order_relaxed) == 0)) {
+                        best = c->snap_pos[i];
+                        bs = i;
+                    }
+                if (bs >= 0) { load_snap(bs); k = best; }
+                else { reset_seq(); k = 0; }
+            }
+        } else if (!hash_ok) {
+            // An image without identity cannot reuse a state, even if the placeholder tokens match.
+            reset_seq();
+            k = 0;
+        } else if (token_seq_ok && cur_hash_ok) {
+            if (best_slot >= 0 && best_pos > L) { load_snap(best_slot); k = best_pos; }
+        } else if (best_slot >= 0) {
+            load_snap(best_slot);
+            k = best_pos;
+        } else {
+            reset_seq();
             k = 0;
         }
         c->pos = (int)k;
@@ -186,8 +506,10 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             // the prompt is already in the cards; the logits of the last processed token are the answer's input
         } else if (tn <= batch) {
             c->a->activate();
+            kv_before_write(c, true, n0, tn);
             c->a->forward(tk, tn, n0, nullptr, false);
             c->b->activate();
+            kv_before_write(c, false, n0, tn);
             c->b->forward_res(c->a->stage_res(), tn, n0, nullptr, false);
             if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk, tn, n0);
         } else {
@@ -208,6 +530,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                         freeq.pop_front();
                     }
                     c->a->activate();
+                    kv_before_write(c, true, n0 + p, m);
                     c->a->forward(tk + p, m, n0 + p, nullptr, false);
                     memcpy(c->pbuf[slot], c->a->stage_res(), (size_t)m * c->hc * 4);
                     {
@@ -233,6 +556,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                     readyq.pop_front();
                 }
                 c->b->activate();
+                kv_before_write(c, false, it.pos, it.count);
                 c->b->forward_res(c->pbuf[it.slot], it.count, it.pos, nullptr, false);
                 if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk + (it.pos - n0), it.count, it.pos);
                 {
@@ -243,8 +567,24 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             }
             ta.join();
         }
+        for (int p = n0; p < n; ++p)
+            hash_token(c->seq_h, (size_t)p, toks[p], c->img_spans, c->salt_valid, c->salt_hi, c->salt_lo);
         c->seq.insert(c->seq.end(), toks + n0, toks + n);
         c->pos = n;
+        kv_prune_dead(c);
+        if (c->snap_n > 0) {  // the end of a prompt is where the next prompt most likely shares its prefix
+            const int slot = c->snap_next++ % c->snap_n;
+            c->snap_pos[slot] = (size_t)n;
+            c->snap_h[slot] = c->seq_h;
+            c->snap_img[slot] = cur_has_img ? 1 : 0;
+            c->snap_ts[slot] = ++c->snap_clock;
+            kv_save_snapshot(c, slot, (size_t)n);
+            c->a->activate();
+            c->a->save_state_dev(c->snap_a[slot]);
+            c->b->activate();
+            c->b->save_state_dev(c->snap_b[slot]);
+        }
+        c->img_spans.clear();
         c->b->activate();
         c->b->sample(1, c->sp, c->seed, &c->last, nullptr);
         if (computed) *computed = tn;
@@ -281,6 +621,7 @@ int solo_split_step(void* h, int* out, int cap) {
                 c->a_spec = false;
             } else {
                 c->a->activate();
+                kv_before_write(c, true, pos, 1);
                 c->a->forward(&last, 1, pos, nullptr, false);
                 memcpy(c->rbuf, c->a->stage_res(), (size_t)c->hc * 4);
             }
@@ -319,6 +660,7 @@ int solo_split_step(void* h, int* out, int cap) {
                 tw = std::thread([c, d, pos, &ok]() {
                     try {
                         c->a->activate();
+                        kv_before_write(c, true, pos + 1, 1);
                         c->a->forward(&d, 1, pos + 1, nullptr, false);
                     } catch (...) {
                         ok = false;
@@ -330,6 +672,7 @@ int solo_split_step(void* h, int* out, int cap) {
             }
             const double dq2 = now_s();
             c->b->activate();
+            kv_before_write(c, false, pos, 1);
             c->b->forward_res(c->rbuf, 1, pos, nullptr, false);
             const double dq3 = now_s();
             int s = -1;
@@ -341,6 +684,7 @@ int solo_split_step(void* h, int* out, int cap) {
                 fprintf(stderr, "pipe %s a=%.2f prep=%.2f b=%.2f samp=%.2f join=%.2f ms\n", hit ? "HIT " : "MISS",
                         (dq1 - dq0) * 1e3, (dq2 - dq1) * 1e3, (dq3 - dq2) * 1e3, (dq4 - dq3) * 1e3, (dq5 - dq4) * 1e3);
             if (!ok) c->a_spec = false;
+            hash_event(c->seq_h, 1, (uint32_t)last);
             c->seq.push_back(last);
             c->pos++;
             c->last = s;
@@ -387,8 +731,10 @@ int solo_split_step(void* h, int* out, int cap) {
         // last + the drafts go through both stages in one batch; deferred: the recurrent state moves on
         // only by commit(n) below, the K/V rows written past the accepted prefix are overwritten next step
         c->a->activate();
+        kv_before_write(c, true, c->pos, 1 + K);
         c->a->forward(in, 1 + K, c->pos, nullptr, false, K > 0);
         c->b->activate();
+        kv_before_write(c, false, c->pos, 1 + K);
         c->b->forward_res(c->a->stage_res(), 1 + K, c->pos, nullptr, K > 0, K > 0);
         int s[17];
         c->b->sample(1 + K, c->sp, c->seed + c->pos, s, nullptr);
@@ -411,7 +757,7 @@ int solo_split_step(void* h, int* out, int cap) {
             c->b->activate();
             c->b->mtp_catchup(in, n, pos0);
         }
-        for (int k = 0; k < n; ++k) c->seq.push_back(in[k]);
+        for (int k = 0; k < n; ++k) { hash_event(c->seq_h, 1, (uint32_t)in[k]); c->seq.push_back(in[k]); }
         c->pos += n;
         int m = 0;
         for (int k = 0; k < i; ++k) out[m++] = d[k];
@@ -449,10 +795,13 @@ int solo_split_force(void* h, int tok) {
             c->a_spec = false;
         }
         c->a->activate();
+        kv_before_write(c, true, c->pos, 1);
         c->a->forward(&tok, 1, c->pos, nullptr, false);
         c->b->activate();
+        kv_before_write(c, false, c->pos, 1);
         c->b->forward_res(c->a->stage_res(), 1, c->pos, nullptr, false);
         if (c->mtp) c->b->mtp_catchup(&tok, 1, c->pos);
+        hash_event(c->seq_h, 1, (uint32_t)tok);
         c->seq.push_back(tok);
         ++c->pos;
         c->b->activate();
@@ -489,6 +838,20 @@ void solo_split_reset(void* h) {
     c->seq.clear();
     c->idx3.clear();
     c->indexed = 0;
+    c->seq_h = {HASH_A0, HASH_B0};
+    c->img_spans.clear();
+    c->salt_valid = false;
+    c->salt_hi = c->salt_lo = 0;
+    for (size_t& p : c->snap_pos) p = (size_t)-1;
+    if (c->snap_kv) {
+        for (int i = 0; i < c->snap_n; ++i) {
+            c->kv_a[i].drop();
+            c->kv_b[i].drop();
+            c->kv_ok[i].store(0, std::memory_order_relaxed);
+        }
+    }
+    c->snap_clock = 0;
+    c->snap_next = 0;
 }
 
 int solo_split_pos(void* h) { return ((SplitCtx*)h)->pos; }
@@ -499,6 +862,10 @@ void solo_split_close(void* h) {
     auto* c = (SplitCtx*)h;
     if (c->pbuf[0]) cudaFreeHost(c->pbuf[0]);
     if (c->pbuf[1]) cudaFreeHost(c->pbuf[1]);
+    c->a->activate();
+    for (uint8_t* p : c->snap_a) if (p) cudaFree(p);
+    c->b->activate();
+    for (uint8_t* p : c->snap_b) if (p) cudaFree(p);
     delete c;
 }
 
@@ -553,12 +920,27 @@ void solo_split_set_image(void* h, int pos0, int n_tok, const float* rows) {
     auto* c = (SplitCtx*)h;
     c->a->activate();
     c->a->set_image(pos0, n_tok, rows);
+    if (pos0 >= 0 && n_tok > 0) c->img_spans.push_back({(size_t)pos0, (size_t)n_tok});
 }
 
 void solo_split_clear_image(void* h) {
     auto* c = (SplitCtx*)h;
     c->a->activate();
     c->a->clear_image();
+    c->img_spans.clear();
+}
+
+void solo_split_set_salt(void* h, unsigned long long hi, unsigned long long lo) {
+    auto* c = (SplitCtx*)h;
+    c->salt_hi = hi;
+    c->salt_lo = lo;
+    c->salt_valid = true;
+}
+
+void solo_split_clear_salt(void* h) {
+    auto* c = (SplitCtx*)h;
+    c->salt_hi = c->salt_lo = 0;
+    c->salt_valid = false;
 }
 
 }  // extern "C"

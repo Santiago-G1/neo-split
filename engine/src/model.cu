@@ -1681,6 +1681,47 @@ KVView Model::kv_view(int ai, int T, int pos0) {
     return kv;
 }
 
+bool Model::kv_streaming() const { return im->ks.on; }
+
+size_t Model::kv_token_bytes() const {
+    const int rb = hp.n_kv * (int)im->kv_row_bytes;
+    int na = 0;
+    for (int il = stage_begin; il < stage_end; ++il) if (!layers[il].recr) ++na;
+    return (size_t)na * 2 * (size_t)rb;
+}
+
+void Model::kv_save_rows(int pos0, int n, void* host) {
+    if (im->ks.on) throw std::runtime_error("kv_save_rows: K/V streaming is not supported");
+    if (pos0 < 0 || n < 0 || pos0 + n > opt.max_ctx) throw std::runtime_error("kv_save_rows: range out of context");
+    const size_t rb = (size_t)hp.n_kv * im->kv_row_bytes, len = (size_t)n * rb;
+    uint8_t* out = (uint8_t*)host;
+    for (int il = stage_begin; il < stage_end; ++il) {
+        if (layers[il].recr) continue;
+        KVView kv = kv_base(layers[il].attn_index);
+        CK(cudaMemcpyAsync(out, (uint8_t*)kv.k + (size_t)pos0 * rb, len, cudaMemcpyDeviceToHost, im->st));
+        out += len;
+        CK(cudaMemcpyAsync(out, (uint8_t*)kv.v + (size_t)pos0 * rb, len, cudaMemcpyDeviceToHost, im->st));
+        out += len;
+    }
+    CK(cudaStreamSynchronize(im->st));
+}
+
+void Model::kv_load_rows(int pos0, int n, const void* host) {
+    if (im->ks.on) throw std::runtime_error("kv_load_rows: K/V streaming is not supported");
+    if (pos0 < 0 || n < 0 || pos0 + n > opt.max_ctx) throw std::runtime_error("kv_load_rows: range out of context");
+    const size_t rb = (size_t)hp.n_kv * im->kv_row_bytes, len = (size_t)n * rb;
+    const uint8_t* in = (const uint8_t*)host;
+    for (int il = stage_begin; il < stage_end; ++il) {
+        if (layers[il].recr) continue;
+        KVView kv = kv_base(layers[il].attn_index);
+        CK(cudaMemcpyAsync((uint8_t*)kv.k + (size_t)pos0 * rb, in, len, cudaMemcpyHostToDevice, im->st));
+        in += len;
+        CK(cudaMemcpyAsync((uint8_t*)kv.v + (size_t)pos0 * rb, in, len, cudaMemcpyHostToDevice, im->st));
+        in += len;
+    }
+    CK(cudaStreamSynchronize(im->st));
+}
+
 KVView Model::kv_base(int ai) {
     Impl& I = *im;
     KVView kv;
