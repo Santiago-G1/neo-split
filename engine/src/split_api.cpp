@@ -177,8 +177,10 @@ int solo_split_step(void* h, int* out, int cap) {
         ++c->pos;
         int tok = -1;
         c->b->sample(1, c->sp, c->seed + c->pos, &tok, nullptr);
+        // Hand the end-of-generation token back so the server can classify it (finish "stop" or
+        // "mark"); swallowing it makes every natural end of turn look like a length cut.
         for (int s : c->stop)
-            if (tok == s) { c->stopped = true; return 0; }
+            if (tok == s) { c->stopped = true; out[0] = tok; return 1; }
         if (c->budget > 0) --c->budget;
         c->last = tok;
         out[0] = tok;
