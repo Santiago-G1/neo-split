@@ -16,6 +16,7 @@
 #include <cuda_fp16.h>
 
 #include "q8l.cuh"
+#include "dot.cuh"
 
 namespace solo {
 namespace hct {
@@ -87,8 +88,40 @@ __device__ __forceinline__ void x16l1(const float* p, float (&xv)[16]) {
     }
 }
 
+// One Q6_K row of K = 256 (one 210-byte block) per lane: 8 values and their block scale.
+struct Q6Kw {
+    uint32_t w0, w1;
+    float d;
+};
+__device__ __forceinline__ Q6Kw q6k_load(const uint8_t* __restrict__ b, int lane) {
+    const int ip = lane / 16, qq = (lane % 16) / 4, l = (lane % 4) * 8;
+    const uint8_t* ql = b + 64 * ip + (qq & 1) * 32 + l;
+    const uint8_t* qh = b + 128 + 32 * ip + l;
+    const int8_t sc = (int8_t)b[192 + 8 * ip + 2 * qq + l / 16];
+    Q6Kw w;
+    w.d = __half2float(*(const half*)(b + 208)) * sc;
+    uint32_t w0 = ld32u(ql), w1 = ld32u(ql + 4);
+    if (qq >= 2) {
+        w0 >>= 4;
+        w1 >>= 4;
+    }
+    const int sh = 2 * qq;
+    w.w0 = (w0 & 0x0F0F0F0Fu) | (((ld32u(qh) >> sh) & 0x03030303u) << 4);
+    w.w1 = (w1 & 0x0F0F0F0Fu) | (((ld32u(qh + 4) >> sh) & 0x03030303u) << 4);
+    return w;
+}
+__device__ __forceinline__ float q6k_dot(const Q6Kw& w, const float (&x)[8]) {
+    float xv[1][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) xv[0][i] = x[i];
+    float sq[1];
+    qdot8<1>(w.w0, w.w1, MAGIC + 32.0f, xv, sq);
+    return w.d * sq[0];
+}
+
 // mode 0: xn already holds the norm; 1: xn = norm(res); 2: post then norm. nr = 260 (inject rows) or 256.
-template <int NT>
+// UW is the up-projection type: T_Q8L (the original path) or T_Q6_K (the quantized model's hc up weights).
+template <int NT, int UW>
 __global__ void __launch_bounds__(NTHR, 1)
     k_hc_tail(const uint8_t* __restrict__ Wdi, size_t rbdi, const uint8_t* __restrict__ Wup, size_t rbup,
               float* __restrict__ res, const float* __restrict__ out, const float* __restrict__ inject_in,
@@ -121,17 +154,27 @@ __global__ void __launch_bounds__(NTHR, 1)
             v[k] = mode == 2 ? xa[i] + oa[i] * wi : xa[i];
         }
     }
-    Q8Lw wb[2][2], wc[2][2];
+    Q8Lw wb[2][2];
+    Q8Lw wc8[2][2];
+    Q6Kw wc6[4][2];
 #pragma unroll
     for (int k = 0; k < 2; ++k)
 #pragma unroll
         for (int r = 0; r < 2; ++r) q8l_load(Wdi + (size_t)min(gB * 2 + r, nr - 1) * rbdi, pB * 2 + k, lane, wb[k][r]);
     auto loadC = [&]() {
+        if constexpr (UW == T_Q8L) {
 #pragma unroll
-        for (int cc = 0; cc < 2; ++cc)
+            for (int cc = 0; cc < 2; ++cc)
 #pragma unroll
-            for (int k = 0; k < 2; ++k)
-                q8l_load256(Wup + (size_t)((hf + 2 * k) * E + min(i0 + cc, E - 1)) * rbup, lane, wc[cc][k]);
+                for (int k = 0; k < 2; ++k)
+                    q8l_load256(Wup + (size_t)((hf + 2 * k) * E + min(i0 + cc, E - 1)) * rbup, lane, wc8[cc][k]);
+        } else {
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+#pragma unroll
+                for (int cc = 0; cc < 2; ++cc)
+                    wc6[s][cc] = q6k_load(Wup + (size_t)(s * E + min(i0 + cc, E - 1)) * rbup, lane);
+        }
     };
 #ifndef HCT_CMODE
 #define HCT_CMODE 0
@@ -215,10 +258,12 @@ __global__ void __launch_bounds__(NTHR, 1)
     // the epilogue's xn values (final since barrier 1): value v = 8 t + 2 s + cc in lane v % 32, slot v / 32
     constexpr int NQ = (8 * NT + 31) / 32;
     float xq[NQ];
+    if constexpr (UW == T_Q8L) {
 #pragma unroll
-    for (int j = 0; j < NQ; ++j) {
-        const int v = 32 * j + lane, t = min(v / 8, NT - 1), sq = (v % 8) / 2, cq = v % 2;
-        xq[j] = __ldcg(xn + (size_t)t * 4 * E + sq * E + i0 + cq);
+        for (int j = 0; j < NQ; ++j) {
+            const int v = 32 * j + lane, t = min(v / 8, NT - 1), sq = (v % 8) / 2, cq = v % 2;
+            xq[j] = __ldcg(xn + (size_t)t * 4 * E + sq * E + i0 + cq);
+        }
     }
     TS(3);
     gbar(bar);
@@ -244,35 +289,64 @@ __global__ void __launch_bounds__(NTHR, 1)
     __syncthreads();
     TS(5);
     if (!hasC) return;
+    if constexpr (UW == T_Q8L) {
 #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        float xv[16];
+        for (int t = 0; t < NT; ++t) {
+            float xv[16];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float4 v = *(const float4*)(&lo[t][16 * (lane & 15) + 4 * k]);
-            xv[4 * k] = v.x;
-            xv[4 * k + 1] = v.y;
-            xv[4 * k + 2] = v.z;
-            xv[4 * k + 3] = v.w;
-        }
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc) {
-            float g0 = q8l_dot(wc[cc][0], xv), g1 = q8l_dot(wc[cc][1], xv);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) {
-                g0 += __shfl_xor_sync(0xffffffffu, g0, o);
-                g1 += __shfl_xor_sync(0xffffffffu, g1, o);
+            for (int k = 0; k < 4; ++k) {
+                const float4 v = *(const float4*)(&lo[t][16 * (lane & 15) + 4 * k]);
+                xv[4 * k] = v.x;
+                xv[4 * k + 1] = v.y;
+                xv[4 * k + 2] = v.z;
+                xv[4 * k + 3] = v.w;
             }
-            const float o0 = __shfl_xor_sync(0xffffffffu, g0, 16), o1 = __shfl_xor_sync(0xffffffffu, g1, 16);
-            float xs4[4];
 #pragma unroll
-            for (int sq = 0; sq < 4; ++sq) xs4[sq] = __shfl_sync(0xffffffffu, xq[t / 4], (8 * t + 2 * sq + cc) % 32);
-            const int i = i0 + cc;
-            if (lane == 0) {
-                const float gs[4] = {g0, o0, g1, o1};
-                float acc = xs4[0] * sigm_(gs[0]);
-                for (int sq = 1; sq < 4; ++sq) acc += xs4[sq] * sigm_(gs[sq]);
-                mixed[(size_t)t * E + i] = acc * 0.25f;
+            for (int cc = 0; cc < 2; ++cc) {
+                float g0 = q8l_dot(wc8[cc][0], xv), g1 = q8l_dot(wc8[cc][1], xv);
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) {
+                    g0 += __shfl_xor_sync(0xffffffffu, g0, o);
+                    g1 += __shfl_xor_sync(0xffffffffu, g1, o);
+                }
+                const float o0 = __shfl_xor_sync(0xffffffffu, g0, 16), o1 = __shfl_xor_sync(0xffffffffu, g1, 16);
+                float xs4[4];
+#pragma unroll
+                for (int sq = 0; sq < 4; ++sq) xs4[sq] = __shfl_sync(0xffffffffu, xq[t / 4], (8 * t + 2 * sq + cc) % 32);
+                const int i = i0 + cc;
+                if (lane == 0) {
+                    const float gs[4] = {g0, o0, g1, o1};
+                    float acc = xs4[0] * sigm_(gs[0]);
+                    for (int sq = 1; sq < 4; ++sq) acc += xs4[sq] * sigm_(gs[sq]);
+                    mixed[(size_t)t * E + i] = acc * 0.25f;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float x8[8];
+            {
+                const float4 a = *(const float4*)(&lo[t][8 * lane]);
+                const float4 b = *(const float4*)(&lo[t][8 * lane + 4]);
+                x8[0] = a.x; x8[1] = a.y; x8[2] = a.z; x8[3] = a.w;
+                x8[4] = b.x; x8[5] = b.y; x8[6] = b.z; x8[7] = b.w;
+            }
+#pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+                float g[4];
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    g[s] = q6k_dot(wc6[s][cc], x8);
+                    g[s] = wsum_(g[s]);
+                }
+                const int i = i0 + cc;
+                if (lane == 0) {
+                    const size_t o = (size_t)t * 4 * E + i;
+                    float acc = __ldcg(xn + o) * sigm_(g[0]);
+                    for (int s = 1; s < 4; ++s) acc += __ldcg(xn + o + (size_t)s * E) * sigm_(g[s]);
+                    mixed[(size_t)t * E + i] = acc * 0.25f;
+                }
             }
         }
     }
@@ -281,14 +355,15 @@ __global__ void __launch_bounds__(NTHR, 1)
 }  // namespace hct
 
 // host launcher: grid = SM count (56 on the P100), one block per SM. bar: a zeroed 8-byte device counter.
+template <int UW>
 inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, size_t rbup, float* res,
                            const float* out, const float* inject_in, const float* nw, float* xn, float* part,
                            float* mixed, float* inject_out, int mode, int nr, float eps, unsigned long long* bar, int T,
                            int nsm, cudaStream_t st) {
-#define HCT(n)                                                                                                     \
-    case n:                                                                                                        \
-        hct::k_hc_tail<n><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
-                                                     inject_out, mode, nr, eps, bar);                              \
+#define HCT(n)                                                                                                         \
+    case n:                                                                                                            \
+        hct::k_hc_tail<n, UW><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
+                                                          inject_out, mode, nr, eps, bar);                              \
         break;
     switch (T) {
         HCT(1) HCT(2) HCT(3) HCT(4) HCT(5) HCT(6) HCT(7) HCT(8)

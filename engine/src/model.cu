@@ -1157,6 +1157,7 @@ bool g_moe_grouped = env_int("SOLO_MOE_GROUPED", 0) != 0;  // windows: experts g
 bool g_fused_shared = env_int("SOLO_FUSED_SHARED", 1) != 0;  // decode: shared expert in two launches
 bool g_fused_hc = env_int("SOLO_FUSED_HC", 1) != 0;  // decode: hc mixer tail in one launch
 bool g_fused_gdn = env_int("SOLO_FUSED_GDN", 1) != 0;  // decode: GDN gates, delta and norm in one launch
+bool g_hc_tail = env_int("SOLO_HC_TAIL", 1) != 0;  // decode: hc tail (Q8L/Q6_K up) in one persistent launch
 void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, int mode = 0) {
     static const int q8act = env_int("SOLO_Q8ACT", 0);  // test: emulate llama.cpp's q8_1 activations
     float* xt = nullptr;
@@ -1379,9 +1380,22 @@ void Model::forward_res(const float* res_host, int T, int pos0, float* logits_ho
     I.last_V = hp.n_vocab;
     I.last_draft = false;
     I.skip_embed = true;
+    if (I.prof) {
+        I.evi = 0;
+        I.mark("start");
+    }
     body(T, pos0, sparse, all_logits, false, deferred);
     I.skip_embed = false;
     CK(cudaStreamSynchronize(st));
+    if (I.prof && T == I.prof_T) {
+        for (size_t i = 1; i < I.evi; ++i) {
+            float ms;
+            CK(cudaEventElapsedTime(&ms, I.ev[i - 1], I.ev[i]));
+            if (!I.pacc.count(I.evn[i])) I.porder.push_back(I.evn[i]);
+            I.pacc[I.evn[i]] += ms;
+        }
+        I.pcount++;
+    }
     if (nlog <= opt.logit_rows && logits_host) memcpy(logits_host, I.h_logits, (size_t)nlog * hp.n_vocab * 4);
 }
 
@@ -1426,7 +1440,6 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     static const int post_norm = env_int("SOLO_HC_POSTNORM", 1);
     bool normed = false;  // xn already holds hc_norm(res) for the next hc_pre (fused into the hc_post before it)
     // round 7 (SOLO_HC_TAIL): for T <= 8 the hc_post_norm before an hc_pre is folded into it (one persistent launch)
-    static const int tail_on = env_int("SOLO_HC_TAIL", 1);
 
     static const char* dump_res = getenv("SOLO_DUMP_RES");  // test: mean residual entering each layer at one position
     static const int dump_res_pos = env_int("SOLO_DUMP_RES_POS", -1);
@@ -1434,7 +1447,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     static const char* dump_streams = getenv("SOLO_DUMP_STREAMS");  // test: full hc streams entering the layers
     static const char* dump_block = getenv("SOLO_DUMP_BLOCK");  // test: residual after layer 0's attention / ffn
     static const int dump_streams_max = env_int("SOLO_DUMP_STREAMS_MAX", 2);
-    const bool tail = tail_on && post_norm && T <= 8 && g_fused_hc;
+    const bool tail = g_hc_tail && post_norm && T <= 8 && g_fused_hc;
     const float* pend = nullptr;  // block output whose hc_post is still to be applied by the next hc_pre
     auto hc_pre = [&](const float* nw, const DW& di, const DW& upw) {
         if (tail && hc_tail(di, upw, I.res, pend, I.inject, nw, I.xn, I.mixed, I.inject, pend ? 2 : (normed ? 0 : 1), T,
@@ -1527,7 +1540,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
             const int ri = I.recr_index[il];
             mm(L.qkvz, I.mixed, I.qkvz, T, C + VD, st);
             float* sstate = I.ssm_state + (size_t)ri * hp.ssm_vh * hp.ssm_state * hp.ssm_state;
-            const bool fused = T < g_gemm_min && g_fused_gdn && L.ba.type == T_BF16;
+            const bool fused = T < g_gemm_min && g_fused_gdn && (L.ba.type == T_BF16 || L.ba.type == T_Q8_0);
             if (!fused) {
                 mm(L.ba, I.mixed, I.ba, T, 2 * hp.ssm_vh, st);
                 gdn_gates(I.ba, L.dt, L.ssm_a, I.beta, I.g, T, hp.ssm_vh, st);
@@ -1536,7 +1549,8 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
             gdn_conv(I.qkvz, C + VD, I.conv_state + (size_t)ri * 3 * C, L.conv_w, I.conv_out, T, C, !deferred, st);
             if (fused)
                 gdn_fused(I.conv_out, I.mixed, (const uint16_t*)L.ba.d, L.dt, L.ssm_a, sstate, I.qkvz + C, C + VD,
-                          L.ssm_norm, I.gdn_n, T, hp.ssm_kh, hp.ssm_vh, E, hp.eps, !deferred, I.beta, I.g, st);
+                          L.ssm_norm, I.gdn_n, T, hp.ssm_kh, hp.ssm_vh, E, hp.eps, !deferred, I.beta, I.g, st,
+                          L.ba.type, (int)L.ba.row_bytes);
             else
                 gdn_delta(I.conv_out, sstate, I.beta, I.g, I.gdn_o, T, hp.ssm_kh, hp.ssm_vh, !deferred, hp.eps, st,
                           I.qf);  // the attention buffers are free here
@@ -1919,9 +1933,9 @@ void Model::ffn_layer(const Layer& L, int T) {
             const int moff = moe_mix_off(T, NU, hp.n_expert, MBT);
             moe_build_tiles_mixed(I.eid, T, NU, hp.n_expert, MBT, etiny, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
             auto gt = [&](const DW& w, const float* x, int ldx, const int* xr, float* y, int ldy, int xn) {
-                gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles, I.ntiles, moff, 0, st, MBT, 1, nullptr, 0, xn);
+                gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles, I.ntiles, moff, 0, st, MBT, 1, nullptr, 0, xn, true, T);
                 gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles + moff, I.ntiles + 1, hp.n_expert, 0, st, 8, 1,
-                           nullptr, 0, xn, false);
+                           nullptr, 0, xn, false, T);
             };
             gt(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, T);
             gt(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, T);
@@ -1929,10 +1943,10 @@ void Model::ffn_layer(const Layer& L, int T) {
             gt(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, T * NU);
         } else {
             moe_build_tiles(I.eid, T, NU, hp.n_expert, MBT, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
-            gemm_tiles(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T);
-            gemm_tiles(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T);
+            gemm_tiles(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T, true, T);
+            gemm_tiles(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T, true, T);
             silu_mul(I.eg, I.eu, I.eh, T * NU * hp.n_ff, st);
-            gemm_tiles(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T * NU);
+            gemm_tiles(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T * NU, true, T);
         }
         moe_combine(I.yp, I.ew, I.moe, T, NU, E, st);
     } else if (T >= 2 && g_moe_grouped) {
@@ -2149,3 +2163,8 @@ void Model::mtp_draft(int tok, int pos, int step) {
 void Model::mtp_reset() { CK(cudaMemset(im->mtp_pending, 0, (size_t)hp.hc * hp.n_embd * 4)); }
 
 }  // namespace solo
+
+namespace solo {
+void hc_set_tail(int on) { g_hc_tail = on != 0; }
+void gdn_set_fused(int on) { g_fused_gdn = on != 0; }
+}

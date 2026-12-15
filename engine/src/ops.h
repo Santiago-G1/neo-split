@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include "matvec.h"
+#include "qtypes.h"
 #include "kvs.h"
 
 namespace solo {
@@ -120,5 +121,5 @@ namespace solo {
 // writes beta and g (for the deferred-commit replay) and the normalized outputs
 void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
-               bool commit, float* beta_out, float* g_out, cudaStream_t st);
+               bool commit, float* beta_out, float* g_out, cudaStream_t st, uint32_t wba_type = T_BF16, int wba_rb = 0);
 }

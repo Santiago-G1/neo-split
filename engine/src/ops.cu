@@ -463,8 +463,11 @@ __global__ void __launch_bounds__(128) k_gdn_fused(const float* __restrict__ qkv
 // holds rows [32 p, 32 p + 32) of column j = tid % 128 (32 registers of state instead of 128), the two sums over the
 // 128 rows are 4 partial sums of 32 added in part order (an fp32 regrouping of k_gdn_fused's sums; SOLO_GDN4=0
 // restores it). The old kernel ran 4 warps on 32 SMs and was latency-bound (~210 GB/s on the state).
+// WB is the beta/alpha weight type: T_BF16 (the original path) or T_Q8_0 (the quantized model).
+template <int WB>
 __global__ void __launch_bounds__(512) k_gdn_fused4(const float* __restrict__ qkv, const float* __restrict__ x,
-                                                    const uint16_t* __restrict__ wba, const float* __restrict__ dt,
+                                                    const uint16_t* __restrict__ wba, int wba_rb,
+                                                    const float* __restrict__ dt,
                                                     const float* __restrict__ ssm_a, float* __restrict__ state,
                                                     const float* __restrict__ z, int ldz, const float* __restrict__ nw,
                                                     float* __restrict__ out, int T, int nkh, int nvh, int K, float eps,
@@ -488,14 +491,31 @@ __global__ void __launch_bounds__(512) k_gdn_fused4(const float* __restrict__ qk
     for (int t = 0; t < T; ++t) {
         const float* xt = x + (size_t)t * K;
         float pb = 0.f, pa = 0.f;
-        for (int k = tid * 2; k < K; k += 1024) {
-            const uint32_t wb = *(const uint32_t*)(wba + (size_t)h * K + k);
-            const uint32_t wa = *(const uint32_t*)(wba + (size_t)(nvh + h) * K + k);
-            const float2 xv = *(const float2*)(xt + k);
-            pb = fmaf(__uint_as_float(wb << 16), xv.x, pb);
-            pb = fmaf(__uint_as_float(wb & 0xffff0000u), xv.y, pb);
-            pa = fmaf(__uint_as_float(wa << 16), xv.x, pa);
-            pa = fmaf(__uint_as_float(wa & 0xffff0000u), xv.y, pa);
+        if constexpr (WB == T_Q8_0) {
+            const uint8_t* r0 = (const uint8_t*)wba + (size_t)h * wba_rb;
+            const uint8_t* r1 = (const uint8_t*)wba + (size_t)(nvh + h) * wba_rb;
+            for (int k = tid * 4; k < K; k += 2048) {
+                const int blk = k / 32, off = k % 32;
+                const block_q8_0* b0 = (const block_q8_0*)r0 + blk;
+                const block_q8_0* b1 = (const block_q8_0*)r1 + blk;
+                const float d0 = __half2float(b0->d), d1 = __half2float(b1->d);
+                const float* xp = xt + k;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    pb = fmaf(d0 * (float)b0->qs[off + i], xp[i], pb);
+                    pa = fmaf(d1 * (float)b1->qs[off + i], xp[i], pa);
+                }
+            }
+        } else {
+            for (int k = tid * 2; k < K; k += 1024) {
+                const uint32_t wb = *(const uint32_t*)(wba + (size_t)h * K + k);
+                const uint32_t wa = *(const uint32_t*)(wba + (size_t)(nvh + h) * K + k);
+                const float2 xv = *(const float2*)(xt + k);
+                pb = fmaf(__uint_as_float(wb << 16), xv.x, pb);
+                pb = fmaf(__uint_as_float(wb & 0xffff0000u), xv.y, pb);
+                pa = fmaf(__uint_as_float(wa << 16), xv.x, pa);
+                pa = fmaf(__uint_as_float(wa & 0xffff0000u), xv.y, pa);
+            }
         }
         pb = warp_sum(pb);
         pa = warp_sum(pa);
@@ -2842,11 +2862,14 @@ void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, 
 namespace solo {
 void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
-               bool commit, float* beta_out, float* g_out, cudaStream_t st) {
+               bool commit, float* beta_out, float* g_out, cudaStream_t st, uint32_t wba_type, int wba_rb) {
     static const int g4 = env_int("SOLO_GDN4", 1);
-    if (g4)
-        k_gdn_fused4<<<nvh, 512, 0, st>>>(qkv, x, wba, dt, a, state, z, ldz, nw, out, T, nkh, nvh, K, eps, commit ? 1 : 0,
-                                          beta_out, g_out);
+    if (wba_type == T_Q8_0)
+        k_gdn_fused4<T_Q8_0><<<nvh, 512, 0, st>>>(qkv, x, wba, wba_rb, dt, a, state, z, ldz, nw, out, T, nkh, nvh, K, eps,
+                                                  commit ? 1 : 0, beta_out, g_out);
+    else if (g4)
+        k_gdn_fused4<T_BF16><<<nvh, 512, 0, st>>>(qkv, x, wba, 0, dt, a, state, z, ldz, nw, out, T, nkh, nvh, K, eps,
+                                                  commit ? 1 : 0, beta_out, g_out);
     else
         k_gdn_fused<<<nvh, SD, 0, st>>>(qkv, x, wba, dt, a, state, z, ldz, nw, out, T, nkh, nvh, K, eps, commit ? 1 : 0,
                                         beta_out, g_out);
@@ -2871,13 +2894,18 @@ void hc_tail_init() {
 }
 bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw,
              float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st) {
-    if (T < 1 || T > 8 || n_embd != hct::E || di.type != T_Q8L || up.type != T_Q8L || di.K != hct::KDI ||
+    if (T < 1 || T > 8 || n_embd != hct::E || di.type != T_Q8L ||
+        (up.type != T_Q8L && up.type != T_Q6_K) || di.K != hct::KDI ||
         (di.M != 256 && di.M != 260) || up.K != 256 || up.M != 4 * n_embd)
         return false;
     if (!g_hct_part) hc_tail_init();
     Scratch& S = scratch();  // one thread-local lookup per call, not per use
-    hc_tail_launch(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed, inject_out, mode,
-                   (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
+    if (up.type == T_Q8L)
+        hc_tail_launch<T_Q8L>(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed,
+                              inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
+    else
+        hc_tail_launch<T_Q6_K>(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed,
+                               inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
     CK(cudaGetLastError());
     return true;
 }

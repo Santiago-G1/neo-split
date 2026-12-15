@@ -851,14 +851,16 @@ __global__ void k_moe_combine(const float* __restrict__ yp, const float* __restr
 
 void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y, int ldy, const int* yrow,
                 const GTile* tiles, const int* ntiles_dev, int max_tiles, int mode, cudaStream_t st, int bt, int ks,
-                float* part, size_t pstride, int xrows, bool prep) {
+                float* part, size_t pstride, int xrows, bool prep, int h2_tokens) {
     Scratch& S = scratch();
     if (W.K % 64) throw std::runtime_error("gemm: K must be a multiple of 64");
     if (max_tiles <= 0) return;
     static const int v = env_int("SOLO_GEMM_V", 2);
+    static const int h2_min = env_int("SOLO_GEMM_H2_MIN", 64);  // token count of the call from which half2 GEMM is used
     if (g_h2 < 0) g_h2 = env_int("SOLO_GEMM_H2", 1);
+    const int h2t = h2_tokens < 0 ? xrows : h2_tokens;
     bool hok = false;
-    if (g_h2 && v != 1 && xrows > 0 && W.K % 256 == 0 && S.xh && (size_t)xrows * W.K <= S.xh_cap) {
+    if (g_h2 && v != 1 && xrows > 0 && h2t >= h2_min && W.K % 256 == 0 && S.xh && (size_t)xrows * W.K <= S.xh_cap) {
         SOLO_TYPE_SWITCH(W.type, gh_ok, hok);
     }
     if (hok) {
@@ -943,7 +945,7 @@ void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaS
         scratch().dense_n = (int*)gpu_alloc(sizeof(int), "dense tiles");
     }
     k_dense_tiles<<<(n + 63) / 64, 64, 0, st>>>(scratch().dense_tiles, scratch().dense_n, T, bt);
-    gemm_tiles(W, X, (int)W.K, nullptr, Y, ldy, nullptr, scratch().dense_tiles, scratch().dense_n, n, mode, st, bt, ks, S.kpart, pstride, T);
+    gemm_tiles(W, X, (int)W.K, nullptr, Y, ldy, nullptr, scratch().dense_tiles, scratch().dense_n, n, mode, st, bt, ks, S.kpart, pstride, T, true, T);
     if (ks > 1) k_ksum<<<dim3((unsigned)((W.M + 255) / 256), (unsigned)T), 256, 0, st>>>(S.kpart, pstride, ks, Y, ldy, (int)W.M, mode);
 }
 
