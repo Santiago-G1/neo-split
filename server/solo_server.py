@@ -690,6 +690,12 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                              period=ls[3] if ls[4] > 0 else None, detections=ls[4], nudged_tokens=ls[6],
                              positions_checked=ls[7], guard_us=round(ls[8] / 1e3, 1))
     n_gen = len(ids)
+    # one line per request in the journal: prompt/decode speed and how much the lookup draft helped
+    if os.environ.get("SOLO_TIMING_LOG", "1") != "0":
+        print("solo: prompt %d in %.0f ms (%.0f t/s), out %d in %.0f ms (%.1f t/s), draft %d/%d"
+              % (computed, (t1 - t0) * 1e3, computed / max(t1 - t0, 1e-9), n_gen, (t2 - t1) * 1e3,
+                 max(n_gen - 1, 0) / max(t2 - t1, 1e-9), s1[1] - s0[1], s1[2] - s0[2]),
+              file=sys.stderr, flush=True)
     return {
         "loop": loop_info,
         "reasoning": reasoning, "content": content, "finish": finish, "n_prompt": len(prompt_ids), "n_gen": n_gen,
