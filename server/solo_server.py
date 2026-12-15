@@ -262,6 +262,12 @@ class Engine:
     def force(self, tok):
         return self.L.solo_force(self.h, tok)
 
+    def draft(self, on):
+        self.L.solo_draft(self.h, 1 if on else 0)
+
+    def sys_end(self, n):
+        self.L.solo_sys_end(self.h, int(n))
+
     def stats(self):
         s = (ctypes.c_long * 4)()
         self.L.solo_stats(self.h, s)
@@ -289,6 +295,113 @@ class Engine:
 
     def conv_free(self, handle):
         self.L.solo_conv_free(handle)
+
+
+class SplitEngine:
+    """Two cards, one sequence: trunk layers 0..split on card 0, split..40 and the head on card 1.
+    No MTP, no drafting, no parking and no prefix reuse; the API is the subset solo_server uses."""
+
+    def __init__(self, lib, model, ctx, batch, split):
+        self.L = ctypes.CDLL(lib)
+        L = self.L
+        L.solo_split_open.restype = ctypes.c_void_p
+        L.solo_split_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.solo_split_prefill.restype = ctypes.c_int
+        L.solo_split_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float,
+                                         ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_ulonglong,
+                                         ctypes.POINTER(ctypes.c_int)]
+        L.solo_split_step.restype = ctypes.c_int
+        L.solo_split_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        L.solo_split_force.restype = ctypes.c_int
+        L.solo_split_force.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.solo_split_request.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        L.solo_split_reset.argtypes = [ctypes.c_void_p]
+        L.solo_split_close.argtypes = [ctypes.c_void_p]
+        L.solo_split_ctx.restype = ctypes.c_int
+        L.solo_split_ctx.argtypes = [ctypes.c_void_p]
+        L.solo_split_batch.restype = ctypes.c_int
+        L.solo_split_batch.argtypes = [ctypes.c_void_p]
+        self.h = L.solo_split_open(model.encode(), ctx, batch, split)
+        if not self.h:
+            raise EngineError("the two-card layer split could not be opened (see the server log)")
+        self.n_ctx = L.solo_split_ctx(self.h)
+        self.n_batch = L.solo_split_batch(self.h)
+        self.out = (ctypes.c_int * 64)()
+        self.can_share = False
+        self.can_handover = False
+        self.can_cancel = False
+        self.can_progress = False
+
+    def request(self, stop, budget, mark):
+        s = sorted(t for t in stop if t >= 0)
+        self.L.solo_split_request(self.h, (ctypes.c_int * max(1, len(s)))(*s), len(s), budget)
+
+    def prefill(self, ids, temp, top_k, top_p, min_p, seed):
+        arr = (ctypes.c_int * len(ids))(*ids)
+        comp = ctypes.c_int(0)
+        t = self.L.solo_split_prefill(self.h, arr, len(ids), temp, top_k, top_p, min_p, seed, ctypes.byref(comp))
+        return t, comp.value
+
+    def step(self):
+        n = self.L.solo_split_step(self.h, self.out, 64)
+        if n < -1:
+            raise EngineError("decode step failed (see the server log)")
+        return list(self.out[:n]) if n > 0 else None
+
+    def force(self, tok):
+        return self.L.solo_split_force(self.h, tok)
+
+    def draft(self, on):
+        pass
+
+    def sys_end(self, n):
+        pass
+
+    def set_device(self):
+        pass
+
+    def cancel(self, on):
+        pass
+
+    def progress(self):
+        return None
+
+    def loop_config(self, mode, g):
+        pass
+
+    def loop_status(self):
+        return [0] * 9
+
+    def stats(self):
+        return [0] * 4
+
+    def kv(self):
+        return None
+
+    def parked(self):
+        return dict.fromkeys(("parked", "tokens", "bytes_used", "bytes_pinned", "bytes_budget", "hits", "partial_hits",
+                              "misses", "parkings", "evictions", "last_park_us", "last_resume_us"), 0)
+
+    def stored(self):
+        return None
+
+    def vram(self):
+        return [0, 0]
+
+    def close(self):
+        self.L.solo_split_close(self.h)
+
+    def conv_export(self, prompt_ids):
+        return None
+
+    def conv_tokens(self, handle):
+        return 0
+
+    def conv_import(self, handle):
+        return False
+
+    def conv_free(self, handle):
+        pass
 
 
 ARGS = None
@@ -405,8 +518,8 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     with (worker.queue if worker is not None else WORKER.queue).turn(client):
         ENGINE.set_device()
         ENGINE.cancel(False)
-        ENGINE.L.solo_draft(ENGINE.h, 0 if p.get("draft") is False else 1)  # "draft": false: one token per step
-        ENGINE.L.solo_sys_end(ENGINE.h, int(p.get("_sys_end") or 0))
+        ENGINE.draft(p.get("draft") is not False)  # "draft": false: one token per step
+        ENGINE.sys_end(p.get("_sys_end") or 0)
         ENGINE.request(set(eog) | set(ends), max_tokens, p.get("_mark") or [])
         client.on_gone = lambda: ENGINE.cancel(True)
         ENGINE.loop_config(LOOP_MODES[lmode], lg)
@@ -970,6 +1083,8 @@ def main(gpus=None):
     ap.add_argument("--kv-window", type=int, default=0,
                     help="tokens of K/V per layer kept in VRAM, the rest in system memory (env SOLO_KV_WINDOW); unset: the whole context if it "
                     "fits, else as many as fit")
+    ap.add_argument("--layer-split", type=int, default=0,
+                    help="two cards, one sequence: trunk layers 0..N on card 0 and N..40 plus the head on card 1 (0: off)")
     ap.add_argument("--alias", default="qwen4-35b-a3b")
     ap.add_argument("--reasoning-effort", default="xhigh", choices=["off", "low", "high", "xhigh"])
     ap.add_argument("--loop-guard", default=os.environ.get("SOLO_LOOP_GUARD", "nudge"), choices=list(LOOP_MODES),
@@ -1007,31 +1122,37 @@ def main(gpus=None):
     DEFAULTS["temp"] = float(kv.get("general.sampling.temp", 1.0))
     DEFAULTS["top_p"] = float(kv.get("general.sampling.top_p", 1.0))
     DEFAULTS["top_k"] = int(kv.get("general.sampling.top_k", 0))
-    cards = list(gpus) if gpus else [conf_gpu()]
-    store = make_store(cards, ARGS)  # one store for every card, so a conversation can move between them
-    got = [None] * len(cards)
+    if ARGS.layer_split:
+        eng = SplitEngine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, ARGS.layer_split)
+        workers = [pool.Worker(0, 0, eng)]
+        POOL = pool.Pool(workers, None)
+        WORKER = workers[0]
+    else:
+        cards = list(gpus) if gpus else [conf_gpu()]
+        store = make_store(cards, ARGS)  # one store for every card, so a conversation can move between them
+        got = [None] * len(cards)
 
-    def load(i):  # not in the main thread, which has to stay free for signals
-        try:
-            got[i] = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup,
-                            device=cards[i], store=store)
-        except AttributeError as e:  # a function is missing
-            got[i] = f"the engine library belongs to another version ({str(e).split(':')[-1].strip()} is missing). Run ./neo setup, or build "                      "it again with engine/build.sh"
-        except (EngineError, OSError) as e:
-            got[i] = e
-    # one card after another: the engine loads one model at a time (api.cpp), and the log stays readable
-    for i in range(len(cards)):
-        loader = threading.Thread(target=load, args=(i,), daemon=True)
-        loader.start()
-        while loader.is_alive():
-            loader.join(0.5)
-        if not isinstance(got[i], Engine):
-            # a half-working pool would silently halve the throughput: name the card and stop
-            print(f"solo: cannot start: card {cards[i]}: {got[i]}", file=sys.stderr, flush=True)
-            os._exit(1)
-    workers = [pool.Worker(i, cards[i], got[i]) for i in range(len(cards))]
-    POOL = pool.Pool(workers, store)
-    WORKER = workers[0]  # the paths that do not route (one card)
+        def load(i):  # not in the main thread, which has to stay free for signals
+            try:
+                got[i] = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup,
+                                device=cards[i], store=store)
+            except AttributeError as e:  # a function is missing
+                got[i] = f"the engine library belongs to another version ({str(e).split(':')[-1].strip()} is missing). Run ./neo setup, or build "                      "it again with engine/build.sh"
+            except (EngineError, OSError) as e:
+                got[i] = e
+        # one card after another: the engine loads one model at a time (api.cpp), and the log stays readable
+        for i in range(len(cards)):
+            loader = threading.Thread(target=load, args=(i,), daemon=True)
+            loader.start()
+            while loader.is_alive():
+                loader.join(0.5)
+            if not isinstance(got[i], Engine):
+                # a half-working pool would silently halve the throughput: name the card and stop
+                print(f"solo: cannot start: card {cards[i]}: {got[i]}", file=sys.stderr, flush=True)
+                os._exit(1)
+        workers = [pool.Worker(i, cards[i], got[i]) for i in range(len(cards))]
+        POOL = pool.Pool(workers, store)
+        WORKER = workers[0]  # the paths that do not route (one card)
     print(f"solo-p100 server on {ARGS.host}:{ARGS.port} (ctx {WORKER.engine.n_ctx}, batch {WORKER.engine.n_batch}, "
           f"effort {ARGS.reasoning_effort})", flush=True)
     while True:
