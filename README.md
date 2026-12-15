@@ -1,584 +1,363 @@
-# Project Neo Unity
+# Project Neo Split
 
-![Project Neo Unity](docs/images/neo-unity-cover.png)
+**Qwen4-35B-A3B on two Tesla P100 (sm_60) in layer split.**
 
-Project Neo is a CUDA inference engine for one model: Qwen4-35B-A3B on one or more Tesla P100 16 GB cards. It was
-written from scratch for sm_60 and for this model's GGUF; it does not link ggml or llama.cpp (one ggml header is
-borrowed for the quantized block layouts). Every weight the GPU multiplies sits in VRAM (14.03 GB per card, plus 0.49 GB
-for the MTP draft block). It serves OpenAI-compatible requests, with tool calls for agents.
+> Based on Project Neo 0.5.0 by JahadTK — https://github.com/JahadTK/Project-Neo (MIT licence, original commit history preserved).
 
-**Several cards, one port.** Each card keeps a complete copy of the model, so a request runs at full single-card speed
-and the cards add up: three conversations at once gave 275 tokens/s together on three cards against 92 on one. Use as
-many cards as the computer has. A conversation parked on a card that is busy with another one is handed to a free card
-in milliseconds and continues there, with the same answer and nothing read again. One card works exactly as 0.4.0 did.
+> **Almost all of this code was vibecoded** — it was written with AI coding agents under human direction. The
+> measurements and the verification are real and are recorded in [docs/SPLIT.md](docs/SPLIT.md) and
+> [docs/VISION-PORT.md](docs/VISION-PORT.md); review the code accordingly.
 
-To install it: [Getting started](#getting-started).
+Project Neo Split is the homelab branch of Project Neo. Instead of keeping a complete copy of the model on each
+card, it splits the 40 trunk layers across two cards and runs one request through both: card 0 executes layers
+0..N and card 1 executes layers N..40 plus the head. The cards cooperate on the same sequence, so one request
+needs both cards. The engine is still a from-scratch CUDA engine for sm_60; it does not link ggml or llama.cpp
+(one ggml header is borrowed for the quantized block layouts).
 
-The model file is ISTA-DASLab's GSQ-RCO **IQ3_XXS** build
-([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
-Apache 2.0): 3.25 bits per weight on average, a per-tensor mix of IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, BF16 and F32 chosen by GSQ + RCO. ISTA reports 100.2% of the BF16 model's task
-average. The model's 20B-parameter n-gram table (41 GB, BF16, used exactly as released) stays in system memory or on
-the SSD and is read one row per token; it never takes VRAM. The token embedding (BF16, 1 GB) stays in system memory
-too.
+The homelab build serves text and images through the same OpenAI-compatible endpoint. The vision tower (mmproj
+qwen3vl_merger) lives on card 0. Speculative drafting (n-gram lookup plus a cross-card pipeline) is enabled by
+default; MTP drafting is opt-in and did not pay off in the measurements.
 
-The environment switches and binaries (`SOLO_*`, `solo_cli`, `solo_server.py`) still carry the project's early name;
-renaming them is a later change.
+## What this repo adds vs 0.5.0
 
-## Getting started
+- **Two-card layer split** — 17/23 first, 20/20 now, with a per-chunk prefill pipeline (two stages, two pinned
+  buffers) and a decode pipeline between the cards.
+- **Vision path** — mmproj projector, Pillow-compatible bicubic preprocess, server-side encode + cache, up to
+  4 images per request, multi-image API.
+- **Speculative drafting** — n-gram lookup with an adaptive window and batch verification; cross-card
+  speculative pipeline with device-state snapshot/rollback and 2-gram/1-gram fallbacks; MTP block on the last
+  stage, opt-in.
+- **Server fixes** — SSE keepalive sent as real data chunks, `finish_reason` `stop`/`tool_calls` from the
+  end-of-generation token, per-request prompt/decode timing log, multi-image requests and the encoded-image
+  cache.
+- **Engine fixes** — IQ4_NL tensors (PLE), the half2 decomposition self-check split onto
+  `SOLO_GEMM_H2_CHECK`, a q8_1 activation-rounding test knob, and the quantized token-embedding row fix used
+  by MTP.
 
-You need a Linux computer with a Tesla P100 16 GB and about 58 GB of free space, on an SSD if possible.
+## Measured numbers
 
-```bash
-git clone https://github.com/JahadTK/Project-Neo.git
-cd Project-Neo
-./neo setup
-```
+All from the two-card homelab host. Decode figures are from the standalone harness with a 200-token corpus
+prompt and 200 generated tokens, greedy; details, rounds and negative results are in
+[docs/SPLIT.md](docs/SPLIT.md) and [docs/VISION-PORT.md](docs/VISION-PORT.md).
 
-Setup asks a few questions (which cards, where the models are or should go, the context size, port, this computer only
-or the whole network) and does the rest: it downloads the ready-made engine (26 MB), the server's Python packages and the
-model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts the server and tests it. No
-compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside this folder, except the models
-if you choose another place for them. If it is interrupted, run it again and it continues.
+| measurement | result |
+|---|---|
+| decode, no drafting | 64-66 t/s |
+| decode, n-gram lookup in batches | 83.6 t/s |
+| decode, speculative pipeline at 17/23 | 88.5 t/s |
+| decode, speculative pipeline at 20/20 | 96-97 t/s |
+| production image request | 74.6 t/s |
+| vision encode, 768×768 | 523 ms |
+| perplexity | unchanged, 5.5632 |
+| context / KV | 294,912 tokens, KV q8_0 |
+| VRAM at 20/20 | GPU0 9.59 + 1.60 GB, GPU1 9.97 + 1.60 GB |
 
-Then:
+The VRAM figures are weights + KV per card at context 294,912; the vision tower adds about 1.2 GB on GPU0.
+Decode without drafting was already near the bandwidth ceiling (~87 % of 74 t/s); the gain comes from
+validating several tokens per pass, not from reading fewer weights.
 
-```bash
-./neo chat                       # a small chat in the terminal
-```
-
-or point any OpenAI-compatible program at `http://127.0.0.1:8094/v1`.
-
-If something does not work, run `./neo doctor`. It checks the computer without changing anything and says what to do. Its
-report holds no names or paths, so you can paste it into a GitHub issue.
-
-### What you need
+## Requirements
 
 | | |
 | --- | --- |
-| card | one or more Tesla P100 16 GB, each with nothing else on it: Project Neo uses nearly all of a card's memory. Other cards do not work, and neither does the 12 GB P100. |
-| system | 64-bit Linux with glibc (Ubuntu, Debian, Fedora, Rocky and others) and Python 3.9 or newer. Windows, WSL, macOS and Alpine are not supported. Setup was tested in clean images of Ubuntu 22.04 and 24.04, Debian 12, Fedora 45 and Rocky Linux 9. |
-| driver | NVIDIA driver 525 to 580, with the proprietary kernel module. 580 is the last branch that supports the P100; newer ones do not, and neither do the packages ending in `-open`. |
-| memory | 8 GB at least, the same for one card or three: the 41 GB n-gram table is shared by every card and counted once. With about 46 GB free (a 64 GB computer) it is kept in memory, which is fastest; with less, it is read from an SSD, which is nearly as fast. See [Memory](#memory). |
-| drive | an SSD. A hard disk is not suitable, unless the n-gram table fits into memory. |
-| processor | any 64-bit Intel or AMD processor; AVX2 is not needed. |
+| cards | two Tesla P100 16 GB (sm_60). The split path needs both cards for one request. |
+| driver | NVIDIA driver 525 to 580, proprietary kernel module. 580 is the last branch that supports the P100. |
+| toolkit | CUDA 12.x with sm_60 support (12.6 tested; CUDA 13 dropped sm_60). gcc 13 or older for CUDA 12.6. |
+| build tools | CMake 3.24 or newer, a host C++ compiler, Python 3.9+ for the server (`jinja2`, `tokenizers`, `numpy`, `Pillow`). |
+| model | SC117 abliterated UD-IQ4_XS split across two GGUF shards, with the PLE IQ4_NL table, plus an F16 `qwen3vl_merger` mmproj. The homelab path is `/var/lib/llama/models/qwen4/sc117-abl-UD-IQ4_XS-00001-of-00002.gguf`. |
+| memory | 8 GB minimum. The n-gram table (41 GB) and PLE table (11.5 GB) can stay on the SSD (`SOLO_NGRAM=ssd`); the homelab CT has 12 GB and uses that mode. A 64 GB host can keep the tables in RAM. |
+| drive | SSD. Both tables are read from it in `SOLO_NGRAM=ssd` mode. |
+| processor | any 64-bit x86 CPU; AVX2 is not required. |
 
-A P100 that the computer does not show at all usually needs "Above 4G Decoding" turned on in the BIOS, and its power
-cable, which is the processor (EPS) type.
+## Build
 
-### Options for scripts
-
-Every question has an option: `./neo setup --yes --gpu 0 --models /data/models --context 64K --port 8094 --local`, and
-`--multi-gpu 0,1,2` for several cards.
-`--ngram DIR` keeps the 41 GB n-gram table in another folder or on another drive, `--find` searches all drives for the
-model files, `--no-download` stops if a model file is missing, `--network --api-key KEY` opens the server to the network.
-`./neo setup --help` lists them all.
-
-### Building the engine yourself
-
-`./neo setup --build` builds the engine from the source in this folder instead of downloading it. It first asks, then
-downloads a compiler, CMake and CUDA 12.6 (about 250 MB, pinned by SHA-256 in `setup/toolchain-linux-64.lock`) into
-`.neo/toolchain`; the system and the driver stay as they are. The ready-made file is made the same way
-(`release/pack.sh`), and its SHA-256 is pinned in `setup/engine.json`.
-
-With your own CUDA 12.x and a host compiler it accepts (gcc 13 or older for 12.6), `engine/build.sh` still works:
+The split engine is built from source. The default CUDA architecture is sm_60; keep it that way, because the
+Pascal tuning is gated on sm_60 and adding another architecture silently disables it.
 
 ```bash
-CUDA_HOME=/usr/local/cuda-12.6 CUDAHOSTCXX=g++-13 engine/build.sh     # into engine/build
+git clone git@github.com:Santiago-G1/neo-split.git
+cd neo-split
+CUDA_HOME=/usr/local/cuda-12.6 CUDAHOSTCXX=g++-13 ./engine/build.sh
 ```
 
-## Memory
-
-The model's 41 GB n-gram table never goes to the card. `ngram` in the settings says where it is read from:
-
-- `auto` (default): `ram` if it fits with room to spare (about 46 GB free), else `drive`. Each start says which and why.
-- `ram`: the whole table is kept in memory.
-- `drive`: only the rows in use are read from the drive, about 4 KB each.
-
-The answers are the same either way. Change it with `./neo config ngram drive`, or in setup with `--ngram-in drive`.
-
-Measured with a limit on the server's memory, the model files on a SATA SSD (Crucial MX500) and not in memory beforehand,
-tokens per second:
-
-| | table in memory | from the SSD, limit 8 or 16 GB |
-| --- | ---: | ---: |
-| reading a 36.6K-token prompt | 933 | 830 |
-| time until its answer starts | 39 s | 44 s |
-| writing, fresh text, three prompts | 96, 104, 126 | 91, 97, 119 |
-| loading the model | 15 s (files already in memory) | 45 - 47 s |
-
-8 and 16 GB gave the same figures. The server also ran at the same speed with limits of 4 and 3 GB; the system needs its
-own memory on top, so 8 GB is a sensible minimum for the computer. Larger computers that cannot hold the table (32 or
-48 GB) were not measured separately. Forcing `ram` where the table does not fit is the slowest
-choice: 270 tokens per second for the same prompt at 16 GB.
-
-That prompt took about 174,000 small reads from the SSD, and each written token takes about 20 until its rows have been used
-before. A hard disk manages one or two hundred such reads per second, so it would need many minutes for a prompt like this
-one: it is not suitable for `drive`.
-
-With the context set to 768K and the files on an NVMe SSD (12,000 random 4 KB reads per second one at a time, 208,000 at 32
-at a time), the same tests as under [Results](#results):
-
-| | table in memory | from the SSD, limit 8 GB |
-| --- | ---: | ---: |
-| reading a 38.8K-token prompt | 930 | 878 |
-| writing, fresh text | 102.9 | 99.2 |
-| writing after the long read | 87.0 | 84.9 |
-
-**What the server itself takes,** next to the n-gram table: about 1 GB (1.5 GB with the table on the drive), plus about
-1.2 GB for every 100K tokens of conversation: the running one and those set aside. So a full 768K conversation takes about
-10 GB, or about 52 GB together with the table in memory. With 8 GB in all, keep to the 64K context.
-
-## Long conversations, and several of them
+`engine/build.sh` configures and builds into `engine/build` with `-DCMAKE_CUDA_ARCHITECTURES=60`. The same,
+by hand:
 
 ```bash
-./neo config context 768K
-./neo restart
+cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
+  -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+  -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_ARCHITECTURES=60
+cmake --build engine/build -j"$(nproc)"
 ```
 
-The context can be 64K, 128K, 256K, 512K or 768K. The newest part of the conversation is on the card; older parts are in the
-computer's memory and are read from there as they are needed. Short prompts are as fast as with 64K (see
-[Results](#results)). With the context really full, measured once each while other jobs were running:
+This produces `engine/build/libsolo_api.so` (the library the server loads), `solo_split`, `solo_cli`,
+`test_vision` and the reference tests. If the library is built in another directory, pass `--lib` to the server.
+The homelab production build used `engine/build-vision/libsolo_api.so`.
 
-| tokens already in the conversation | reading | writing |
-| --- | ---: | ---: |
-| 131K | 878 | 89 - 109 |
-| 262K | 828 | 87 - 90 |
-| 512K | 781 | 74 - 84 |
-| 760K | 734 | 70 - 73 |
-
-Only what is new is read, so the wait for an answer depends on the new message, not on the conversation:
-
-| seconds until the answer starts | 2K new tokens | 8K | 32K |
-| --- | ---: | ---: | ---: |
-| after 100K tokens | 2.4 | 9.5 | 38 |
-| after 512K tokens | 3.1 | 12.1 | 49 |
-
-Reading 760K tokens at once takes 17 minutes. Codes hidden at four depths of a prompt of about 750K tokens were found 4 out
-of 4 times.
-
-**Several conversations.** When a request belongs to another conversation, the current one is set aside in memory and
-continued later without reading it again: coming back to 105K tokens takes about half a second instead of two minutes.
-Conversations with the same long system prompt share it. One answer is still written at a time.
-
-- `conversations_ram`: how much memory they may take, in GB. `auto` (default) is half of what is left next to the n-gram
-  table and the system; `0` turns it off. The one unused for longest goes first.
-- `conversations_disk`: GB on the drive for those that no longer fit; `0` (default) is off. These survive a restart. The files
-  hold the text of your conversations, readable only by you; they are in `.neo/conversations` or `conversations_folder`.
+## Run
 
 ```bash
-./neo config conversations_disk 50
+export SOLO_NGRAM=ssd
+export SOLO_GEMM_H2=0
+/root/neo/venv/bin/python server/solo_server.py \
+  /var/lib/llama/models/qwen4/sc117-abl-UD-IQ4_XS-00001-of-00002.gguf \
+  --host 0.0.0.0 --port 8080 --ctx 294912 --batch 2048 \
+  --layer-split 20
 ```
 
-`GET /stats` shows what is set aside. Continued answers are the same as if the conversation had never been set aside.
+- `--layer-split N` puts trunk layers 0..N on card 0 and N..40 plus the head on card 1. The split was 17/23
+  first and 20/20 now. `--layer-split 0` disables the split and uses the single-card engine.
+- `--ctx` and `--batch` are the context and prompt batch. The homelab uses 294,912 and 2048.
+- `--lib PATH` selects the `libsolo_api.so` to load (default: `engine/build/libsolo_api.so`).
+- The mmproj is found next to the model (`mmproj*.gguf`) or via `SOLO_MMPROJ`; vision is only available on the
+  split path.
+- For a network bind without an API key, the server requires `--no-key-on-network` (or an API key via
+  `NEO_API_KEY`/`--api-key`). The homelab unit uses `--no-key-on-network` on the trusted LAN.
 
-## Several cards
+The production service is [`deploy/neo-server.service`](deploy/neo-server.service), a copy of the homelab unit.
+It sets `SOLO_NGRAM=ssd`, `SOLO_GEMM_H2=0`, `--ctx 294912 --batch 2048 --layer-split 20`, and runs
+`server/solo_server.py`. Copy it to `/etc/systemd/system/` and enable it if you want the same setup.
 
-```bash
-./neo setup --multi-gpu 0,1,2      # or later: ./neo config gpus 0,1,2 && ./neo restart
-```
+On the split path, drafting is controlled by the request (`"draft": false` disables the n-gram lookup for
+that request) and the `SOLO_SPLIT_*` environment switches below. The generic `--no-mtp` and `--no-lookup`
+flags configure the single-card engine, not the split engine.
 
-Each card keeps a complete copy of the model, so a request never spans cards: its speed is the single-card speed, and
-the cards add up. 320-token answers, 64K context:
+## The two-card layer split
 
-| cards | conversations at once | decode rate | per answer | all of them together |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 1 | 98 tokens/s | 3.4 s | 94 tokens/s |
-| 1 | 3 | 98 tokens/s | 6.9 s | 92 tokens/s |
-| 2 | 2 | 98 tokens/s | 3.5 s | 185 tokens/s |
-| 3 | 3 | 98 tokens/s | 3.5 s | 275 tokens/s |
-| 3 | 1 | 98 tokens/s | 3.4 s | 93 tokens/s |
-| 2 | 6 | 97 tokens/s | 7.0 s | 181 tokens/s |
-| 3 | 6 | 97 tokens/s | 5.3 s | 272 tokens/s |
+There are 40 trunk layers plus the head. Card 0 runs the first stage (layers 0..N), card 1 runs the second
+stage (layers N..40 plus the head), and the residual/KV state crosses the two stages. The first split was
+17/23: 17 layers on card 0 and 23 plus the head on card 1. It made card 1 the bottleneck. With the speculative
+pipeline, a hit costs max(A, B); 20/20 balances the stages and measured 96-97 t/s against 88.3 t/s at 17/23.
 
-Two columns, both in tokens/s, and they answer different questions:
+- **Prefill** is a two-stage per-chunk pipeline: two threads and two pinned buffers. Each stage works on a
+  chunk while the other stage works on the previous/next one.
+- **Decode** is sequential per token unless the speculative pipeline is active: while card 1 processes token
+  i, card 0 speculates the next token. A wrong guess is rolled back from a device snapshot.
+- **KV** is q8_0 on each card. At context 294,912 it takes 1.60 GB per card.
+- **Vision** runs on card 0 (mmproj encode and injection).
+- The split engine is one request at a time; it has no parking/handover and no prefix reuse. Those upstream
+  features belong to the single-card/multi-card data-parallel path, not this one.
 
-- **decode rate** is what one answer is written at, the figure [Results](#results) advertises (about 101 tokens/s on
-  fresh text; 98 here, where the answers are shorter). It is the same on one card and on three, because a request never
-  spans cards.
-- **all of them together** is the tokens of every conversation divided by the wall time, prompt reading included. It is
-  the throughput of the whole server, which is what several cards are for.
+## Vision
 
-Read the table by row: **one** conversation decodes at 98 tokens/s and the server does 94, on one card or three — there
-is nothing to add. **Three** conversations decode at 98 each on one card too, but they queue (6.9 s per answer) and the
-server manages 92 in all; on three cards they run side by side (3.5 s per answer) and the server manages 275, which is
-3.0x. The cards add throughput, not latency.
+The homelab model uses a qwen3vl_merger projector (`mmproj`, F16). The server:
 
-![Decode rate and throughput as the cards are added](docs/images/neo-unity-scaling.png)
+- detects `image_url`/`image` content parts with `data:` base64 URLs;
+- preprocesses with a Pillow-compatible bicubic resize and normalization;
+- encodes with the mmproj on card 0 and injects the image rows into the prefill at the `<|image_pad|>`
+  positions;
+- caches encoded rows by image bytes and by pixel hash (an LRU of 8; a re-saved copy of the same picture
+  still hits);
+- accepts up to 4 images per request; a fifth returns HTTP 400.
 
-The measurements above are from three cards because that is how many the test machine has; there is no limit in the
-server. Each card is one worker thread with its own copy of the model, so throughput grows with the number of cards
-until the computer runs out of cards, PCIe lanes or memory for the shared conversation store.
+A 768×768 image is 576 tokens and took 523 ms to encode in production (520 ms best of 5 on the bench). The
+vision tower adds about 1.2 GB of VRAM on GPU0 and is loaded and warmed up at startup. The image tokens cost
+about the same per token in prefill as text. See [docs/VISION-PORT.md](docs/VISION-PORT.md) for the contract,
+validation, optimization history and measured limits.
 
-With more conversations than cards they wait their turn, and the cards still add up. Requests are served in the order
-they arrived, as before. `./neo status` shows a line per card, with the requests each served.
+`SOLO_IMAGE_MAX_TOKENS` (default 1024) caps the image token budget and therefore the resolution of large
+images.
 
-**Conversations move between cards.** A conversation parked on a card that is now busy with another one is handed to a
-free card and continues there: 7 ms for 50,000 tokens, 35 ms for 250,000, and nothing is read again.
+## Speculative drafting
 
-![A conversation moves to a free card](docs/images/neo-unity-handover.png)
+- **N-gram lookup** — a 3-token index over the generated sequence proposes a continuation; the adaptive window
+  picks how many tokens to verify, using the measured acceptance. Verification runs `last + K` tokens in one
+  batch through both stages and commits only the accepted prefix. It is on by default; `SOLO_SPLIT_LOOKUP=0`
+  or the request field `"draft": false` disables it.
+- **Cross-card pipeline** — while card 1 runs the current token, card 0 computes the residual for a guessed
+  next token. Card 0's state is saved in VRAM (D2D, 29.9 MB) before speculating; a miss loads the snapshot
+  (0.1 ms) and recomputes with the real token. Guesses come from the 3-gram lookup, then the last repeated
+  2-gram, then a 1-gram fallback. It is on by default; `SOLO_SPLIT_PIPE=0` disables it.
+- **MTP** — the last stage can load the MTP block with `SOLO_SPLIT_MTP=1` (off by default). It measured 58 %
+  acceptance but no net gain (66.2 vs 67.1 t/s), so it stays opt-in.
+- The speculative results are bit-identical to the serial path (T=1 forwards, verified token ids). The PPL
+  calculation does not go through the speculative step.
 
-The answer is the same as if the conversation had never moved. If it cannot be handed over (it was evicted, or too
-little of it matches), the new card reads the prompt again: correct, just slower.
+## Server and API
 
-How it works, in short: one process, one worker thread per card, one conversation store for all of them (pinned memory,
-4,096-token pages), so a parked conversation is a list of pages any card can pick up. The server decides which card
-serves a request by the conversation it belongs to: the first 512 tokens after the system prompt, or an
-`X-Conversation-Id` header if the client sends one. That is only a hint for routing; the engine still matches
-conversations by their longest common token prefix, so a wrong hint costs a handover, never a wrong answer.
+The server speaks the OpenAI chat completions API at `http://HOST:PORT/v1`. The model name can be anything;
+`/v1/models` returns `qwen4-35b-a3b`. One request runs at a time on the split pair.
 
-## Everyday use
-
-| command | |
-| --- | --- |
-| `./neo start` | starts the server in the background and returns when it answers |
-| `./neo stop` | stops it; an answer in progress gets a few seconds to finish |
-| `./neo restart` | both |
-| `./neo status` | is it running, at which address, with which models; one line per card |
-| `./neo test` | a quick test of the running server, with a tool call |
-| `./neo logs` | the server's log (`-f` follows it) |
-| `./neo config` | shows the settings; `./neo config context 768K` changes one; `./neo restart` applies it |
-| `./neo setup` | asks the questions again, for example to change the card or the models folder |
-| `./neo service on` | starts the server automatically (a systemd user service; off by default) |
-| `./neo uninstall` | removes what setup made; the models only if you say so separately |
-
-The settings are in `neo.conf`, a small text file. After a restart of the computer, run `./neo start` again, or turn the
-service on.
-
-## Updating
-
-```bash
-./neo update
-```
-
-shows what is new and asks. The new version is downloaded, checked and tested on your card before anything is replaced; if
-it fails, the installed version stays and is started again. Models and settings are kept. `./neo update --rollback` goes
-back to the version before. Project Neo never looks for updates by itself.
-
-**From a version without `./neo`** (before 0.3.0), run these two once, in your Project-Neo folder:
-
-```bash
-git stash && git pull
-./neo setup
-```
-
-(`git stash` puts aside files you may have changed; `git stash pop` brings them back.) Setup finds the models you already
-have and asks before it uses or downloads anything. Starting the server by hand with `server/run.sh` still works.
-
-## Agents and programs
-
-The server speaks the OpenAI chat completions API at `http://127.0.0.1:8094/v1`. The model name can be anything; the API
-key only matters if you set one. One request runs at a time on each card; others wait their turn, and a client that
-disconnects gives up its place.
-
-- **Tool calls** work as with OpenAI: `tools` in, `tool_calls` out, streamed or not, several in one answer, arguments in
-  the types the tool's schema asks for. In a stream, each call arrives in one piece when it is complete. `tool_choice`:
-  `auto`, `none`, `required` or a named function; `parallel_tool_calls: false` gives one call at a time. Text that is not
-  a complete, well-formed call to one of your tools comes back as text.
-- **Reasoning** comes back as `reasoning_content`. Clients that send it back with the history keep the model's reasoning in
-  the conversation, as the model expects, and later turns have less to read again.
-- **Long prompts:** a stream answers at once and sends a comment line every 10 seconds while the prompt is read, so
-  clients do not time out. Without `stream`, set a long timeout: 60K tokens take about a minute to read.
-- **Network access:** the server listens on this computer only, unless you choose otherwise in setup. It needs an API key
-  for that (`Authorization: Bearer KEY`). The connection is not encrypted; use it in networks you trust, or behind a proxy
-  with TLS.
-- **Text stays text:** control tokens such as `<|im_end|>` inside a message, a file or a tool result are read as ordinary
-  characters, so they cannot end a message or pose as another one. `/v1/completions` takes raw prompts, control tokens
-  included.
-- Not supported: images, `n` above 1, `logprobs`, `response_format` (ignored).
+- **Tool calls** as with OpenAI: `tools` in, `tool_calls` out, streamed or not, several in one answer,
+  arguments in the types the tool schema asks for. `tool_choice`: `auto`, `none`, `required` or a named
+  function; `parallel_tool_calls: false` gives one call at a time. Text that is not a complete, well-formed
+  call to one of your tools comes back as text.
+- **Reasoning** comes back as `reasoning_content`. Clients that send it back with the history keep the
+  model's reasoning in the conversation.
+- **Streaming** sends data chunks (not SSE comments) as a keepalive while the prompt is read, so clients with
+  stale-stream detectors do not time out. A natural stop or a tool call is reported as `finish_reason`
+  `stop` or `tool_calls`; the end-of-generation token is returned for that classification.
+- **Images**: up to 4 `data:` image URLs per request on the split path (see [Vision](#vision)).
+- **Timing log**: one line per request in the journal with prompt/decode time and draft counts
+  (`SOLO_TIMING_LOG=0` disables it).
+- **Network access**: the server listens on localhost unless you choose otherwise; a network bind needs an
+  API key unless `--no-key-on-network` is given.
+- **Text stays text**: control tokens such as `<|im_end|>` inside a message, a file or a tool result are read
+  as ordinary characters. `/v1/completions` takes raw prompts, control tokens included.
+- **Keys**: `NEO_API_KEY` or `--api-key` requires `Authorization: Bearer KEY`.
+- **Not supported**: `n` above 1, `logprobs`, `response_format` (ignored).
 
 Endpoints:
 
-- `POST /v1/chat/completions`: see above.
-- `POST /v1/completions` and `POST /completion` (llama.cpp style, with llama.cpp-style `timings`).
-- `GET /v1/models`, `GET /health` (also how many requests are running and how many wait), `GET /stats` (cumulative decode
-  steps, drafted, accepted and emitted tokens; the context size, the batch, and the free VRAM now and when the server
-  became ready; with several cards, one line per card with the requests it served and the conversations it took over or
-  handed on).
+- `POST /v1/chat/completions`
+- `POST /v1/completions` and `POST /completion` (llama.cpp style, with llama.cpp-style `timings`)
+- `GET /v1/models`, `GET /health`, `GET /stats`
 
-Request fields: `max_tokens` (or `max_completion_tokens`, `n_predict`), `temperature`, `top_p`, `top_k`, `min_p`,
-`seed`, `stop`, `stream`, `stream_options.include_usage`, and:
+Request fields: `max_tokens` (or `max_completion_tokens`, `n_predict`), `temperature`, `top_p`, `top_k`,
+`min_p`, `seed`, `stop`, `stream`, `stream_options.include_usage`, and:
 
 - `reasoning_effort`: `off`, `low`, `high` or `xhigh` (also `none`, `minimal`, `medium`, `max` as aliases), or
-  `chat_template_kwargs: {"enable_thinking": false}`. The server default is `xhigh` (`./neo config reasoning low`).
+  `chat_template_kwargs: {"enable_thinking": false}`. The server default is `xhigh`.
 - `loop_guard`: see [Loop guard](#loop-guard).
-- `return_progress: true` with `stream`: chunks with `prompt_progress` (`total`, `cache`, `processed`, `time_ms`) while the
-  prompt is read, as llama-server has them.
+- `return_progress: true` with `stream`: chunks with `prompt_progress` (`total`, `cache`, `processed`,
+  `time_ms`) while the prompt is read.
+- `draft`: `false` disables the n-gram lookup for that request.
 
-Sampling defaults come from the GGUF's `general.sampling.*` keys when present (otherwise temperature 1.0, top-p 1.0,
-top-k off). `usage.prompt_tokens_details.cached_tokens` says how much of the prompt did not have to be read again.
+Sampling defaults come from the GGUF's `general.sampling.*` keys when present (otherwise temperature 1.0,
+top-p 1.0, top-k off).
 
-## Running by hand
+## Context, KV and memory
 
-`server/run.sh [CTX] [GPU] [PORT] [server args]` runs the server in the foreground on one card;
-`server/run_unity.sh [CTX] GPUS [PORT] [server args]` does the same for several
-(`server/run_unity.sh 65536 0,1,2 8094`). Both use the models, engine and Python packages of `./neo setup` if there are
-any, or `NEO_MODEL` (split 1; split 2 must be next to it), `engine/build` and `PYTHON` (with `jinja2` and `tokenizers`).
+The homelab runs `--ctx 294912` with KV q8_0. The KV is kept on the cards: at 20/20 it is 1.60 GB per card.
+The split build was measured at that context; the server accepts larger values, but the numbers here are for
+294,912.
 
-The model files are
-[`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf)
-(15.5 GB) and
-[`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf)
-(41 GB). The IQ3_XXS file is split 1 of 2 and the n-gram file is its split 2; by hand, link it next to split 1:
+The model weights are 19.56 GB in total, split 9.59 GB / 9.97 GB across the cards at 20/20, plus 1.60 GB of
+KV on each. The vision tower adds about 1.2 GB on card 0 when used. At 20/20 and context 294,912 the measured
+free VRAM was 4,487 MiB on GPU0 and 4,125 MiB on GPU1.
 
-```bash
-cd /path/to/models
-ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
-```
+The 41 GB n-gram table and the 11.5 GB PLE table stay out of VRAM. `SOLO_NGRAM=ssd` (the homelab setting)
+leaves them on the SSD and reads the rows needed per token/chunk; `ram` keeps them in system memory when the
+host has enough. On the 12 GB homelab CT the page cache does not retain the PLE table: measured ~1.4 ms per
+token in decode and 80-900 ms per short prefill chunk. A thread pool for the page faults was tried and
+reverted (no measurable gain, more variance).
 
-## Results
-
-All numbers are from one Tesla P100-PCIE-16GB at stock clocks (1328 MHz, 175 W limit), tokens per second.
-
-![Project Neo against llama.cpp on the same card](docs/images/neo-unity-speed.png)
-
-| test | Project Neo, 64K context | llama.cpp d264076 | ratio |
-| --- | ---: | ---: | ---: |
-| writing, fresh text | 101.1 | 44.4 | 2.3x |
-| code edits (a .py file repeated with a change) | 157.7 | 57.7 | 2.7x |
-| doc edits (a .md file repeated with a change) | 164.5 | 62.0 | 2.7x |
-| reading a 38.8K-token prompt | 920 | 395 | 2.3x |
-| writing after the long read | 86.7 | 33.1 | 2.6x |
-| reading a 2K / 8K-token prompt | 854 / 918 | 522 / 506 | 1.6x / 1.8x |
-
-These are the 0.5.0 numbers, measured against 0.4.0 on the same card in four alternating runs: fresh decode is within
-0.03% of 0.4.0, and the rest is unchanged. The 768K-context column of 0.4.0 was measured separately and is not repeated
-here; a 768K context costs nothing measurable in speed (see [Long conversations](#long-conversations-and-several-of-them)).
-
-llama.cpp is upstream commit d264076 on the same card with the same model file, built for sm_60 with CUDA 12.6, with
-its MTP drafting on (`bench/llama_ref.sh`). Project Neo drafts with the model's MTP block and with n-gram lookup.
-Drafted tokens are accepted only when they match the model's own choice, but draft windows add up their floating-point
-sums in a different order from single-token decoding, partly in half precision, so greedy text can occasionally differ
-from a run without drafting.
-
-### One card against two
-
-![One Tesla P100 against two](docs/images/neo-vs-2card.png)
-
-For context, the same tests on two 2-card engines, each tensor-split over two P100s:
-
-| test | Project Neo, 1 card | [TK-P100](https://github.com/JahadTK/TK-P100), 2 cards | [Scream-P100](https://github.com/Megla123/Scream-P100) q4e, 2 cards |
-| --- | ---: | ---: | ---: |
-| writing, fresh text | 101.1 | 149.6 | 158.4 |
-| code / doc edits | 157.7 / 164.5 | 308 / 333 | 321 / 339 |
-| reading a 38.8K-token prompt | 920 | 1884 | 2116 |
-| writing after the long read | 86.7 | 131 | 129 |
-
-The 2-card engines run a different file, Unsloth's UD-Q4_K_XL GGUF of the same model, because neither of them can
-load IQ3_XXS. So this is not a like-for-like comparison of engines: it shows what one card does next to two. Those two
-engines split one request across both cards, which makes each request faster; Project Neo keeps a whole copy on each
-card, which makes more requests at once faster instead (see [Several cards](#several-cards)).
-
-### Perplexity
-
-512-token chunks, the second half of each chunk scored (llama-perplexity's method, `bench/ppl_compare.sh`):
-
-| text | Project Neo | llama.cpp |
-| --- | ---: | ---: |
-| llama.cpp ggml-cuda source (`bench/texts/ggml-cuda-12.files`) | 2.2014 | 2.2022 ± 0.031 |
-| Vim's `version9.txt` | 3.3893 | 3.3880 ± 0.052 |
-
-## How it was measured
-
-- Speed: upstream Scream-P100's `bench/bench.py` (Megla123/Scream-P100), one slot. Its tests: `fresh` (12 new
-  prompts, 300 tokens each, greedy, reasoning low), `edit` (the model repeats a Python file and a Markdown file with
-  a small change; drafting pays here), `long` (one cold read of ~38.8K tokens, then up to 200 tokens). The 2K and 8K
-  prompt rates come from `bench/ctx_speed.py`.
-- Clean A/B on one card: a freshly started server for each run, the builds alternating (A B A B), the mean of two
-  runs (`bench/ab.sh`, `bench/abn.sh`, `bench/prompt_ab.sh`). Warm: the n-gram table already in the page cache.
-  Project Neo's loop guard off for speed runs.
-- Nothing else was running on the machine during Project Neo's runs. The 2K and 8K prompt rates are
-  means of two cold starts; a 2K prompt varies a few percent from start to start.
-- Machine: Core i9-7900X, 92 GB DDR4, P100 at PCIe x16. The 2-card engines were measured one at a time on the same
-  machine, the day before.
-- Several cards: three P100s (the third on PCIe x8), 64K context, 320-token answers, greedy. N conversations started
-  together, each on its own thread, so they really overlap; "together" is the tokens of all of them divided by the wall
-  time. The handover figures are the move itself, from `/stats`, with a 768K context on two cards.
-
-## Environment switches
-
-For tests and comparisons; normal use needs none of them.
-
-| switch | default | what |
-| --- | --- | --- |
-| `SOLO_BATCH` | unset | prompt tokens per forward call, same as `--batch`; unset chooses 2048, 1024 or 512 (see [VRAM and context size](#vram-and-context-size)) |
-| `SOLO_LOOP_GUARD` | `nudge` | server default for the loop guard (`off`, `report`, `nudge`, `end_reasoning`, `stop`) |
-| `SOLO_LOOP_ESCALATE` | `8192` | with `nudge`: end the reasoning if a loop goes on this many tokens after detection (0: never) |
-| `SOLO_DRAFT_SET` | `engine/data/draft_set_qwen4.txt` | the MTP draft vocabulary: the 64K tokens the model generates most (`bench/draft_corpus.py`, `bench/draft_set.py`); empty means token ids 0..65535 |
-| `SOLO_NGRAM` | `ram` | `ssd`: the n-gram table stays on the drive and its rows are read as needed (see [Memory](#memory)); `./neo` sets it |
-| `SOLO_NGRAM_WARM` | `1` | with `SOLO_NGRAM=ram`: page the n-gram table and token embedding into the page cache in the background at load |
-| `SOLO_CALIBRATE` | `1` | measure draft costs at load; `0` uses fixed costs, for repeatable drafting in A/B tests of outputs |
-| `SOLO_GEMM_H2` | `1` | half2 prompt GEMM (see [Numerics](#numerics)); `0` restores the fp32 GEMM |
-| `SOLO_GEMM_N` | `1` | the k_gemmN family of prompt GEMMs; `0` restores the earlier half2 kernel |
-| `SOLO_HALF2` | `1` | half2 for verify windows of 2-16 tokens; `0` restores fp32 |
-| `SOLO_ATTN_S`, `SOLO_GDN2` | `1` | sparse prompt attention and the two-kernel prompt GDN; `0` restores the older kernels |
-| `SOLO_GN_L`, `SOLO_GN_D64`, `SOLO_GN_D128`, `SOLO_GN_Q128`, `SOLO_GN_KSD`, `SOLO_D2L` | `1` | newer prompt GEMM kernels, tile sizes and weight layouts; `0` turns each off |
-| `SOLO_ETINY` | `8` | a separate GEMM for expert tiles of at most this many tokens; `0` turns it off |
-| `SOLO_ATTN_CELLS` | `80` | selected cells per block in the decode attention (see [Numerics](#numerics)); `0` splits the work by position, as before |
-| `SOLO_IDX_T`, `SOLO_GDN4`, `SOLO_HC_TAIL`, `SOLO_MTP_KV` | `1` | the newer indexer, decode GDN, decode hc chain and MTP catch-up; `0` restores the older ones |
-| `NEO_GPUS` | unset | the cards for `server/run_unity.sh` when `--gpus` is not given; `./neo` sets it |
-| `NEO_POOL_DEBUG` | unset | `1` logs every routing decision and handover to the server log |
-
-`engine/build/solo_cli` runs the engine without the server (prompt logits, greedy generation, timing, perplexity).
-
-## VRAM and context size
-
-The default is a 64K context (65,536 tokens), with prompts read 2,048 tokens at a time (the batch). All GPU memory is
-reserved while the server starts, before it reports ready (`solo: ready: all VRAM reserved, ...` in its log). Nothing
-more is allocated after that, so a running server cannot run out of VRAM. On a P100 with nothing else on the card, 425 MiB
-stay free at 64K and about 160 MiB at 768K.
-
-- The K/V cache of older tokens (about 12 KB a token) lives in system memory; the card keeps the newest ones and those used
-  recently, in whatever space the context's index leaves: about 100K tokens while a 768K context is nearly empty, about 9K
-  when it is full. This moves data and changes no arithmetic: logits and texts are bit-identical to a run that keeps
-  everything on the card, checked up to 94K tokens, and at 257K between two very different amounts on the card.
-- The batch is chosen at startup: 2,048 if it fits, else 1,024, else 512, with a line in the log saying why. Prompts
-  read about 5% slower at 1,024 and about 20% slower at 512; writing speed is about the same.
-- `--batch N` or `SOLO_BATCH=N` is taken as given. If it does not fit, the server stops with a message that names a
-  batch or a context that would.
-- At the context limit: a prompt that is too long gets HTTP 400 (`context_length_exceeded`), also for streamed requests.
-  An answer that reaches the end of the context stops with `finish_reason: "length"`. The last 20 positions are kept
-  free for draft windows.
+Decode is launch-latency-bound, not bandwidth-bound: a MoE token reads about 1.8 GB of weights, which would be
+about 1.2 ms at 1.46 TB/s, but the ~1000 small matvec launches per token take ~15.6 ms. That is why the
+speculative/drafting work attacked the number of passes rather than the bytes.
 
 ## Numerics
 
-- Weights are used exactly as stored; dequantization matches llama.cpp bit for bit for all 13 types in the file.
-- K/V cache: int8 (q8_0 blocks, Hadamard-rotated like llama.cpp).
-- Single-token decode, decode experts, attention and the GDN state: fp32 activations and fp32 accumulation.
-- Prompt reading (windows of 17+ tokens), quantized matrices including experts: half2 by default, chosen after quality
-  gates; `SOLO_GEMM_H2=0` restores the fp32 GEMM. BF16/F32 matrices stay fp32. What is fp16:
-  - the weights as d*q - m with q an exact fp16 integer (|q| <= 128; every value of every matrix is checked at load);
-  - the activations, scaled per (row, 256-value block) by a power of two into [8, 16);
-  - partial sums of products, flushed to fp32 (the bound keeps every partial below 32768).
-
-  Scales, K-quant mins (fp32 activation sums), the per-256 rescale, split-K and the outputs stay fp32. The basic
-  kernel, k_gemmN, groups the fp16 partials by k pairs: a half2 accumulator holds one output, its low half the even k,
-  its high half the odd k, each half at most 16 products (flushed every 32 k; every 16 k for Q6_K, IQ2_XS, IQ2_S,
-  IQ1_M), then acc += (d 2^-s) (lo + hi) in fp32. The newer kernels below keep these partial sums.
-
-  k_gemmN's gates against the fp32 GEMM: perplexity (batch 512) 2.2013 / 3.3868 (fp32 2.2002 / 3.3872; ggml-cuda-12 / vim9);
-  logits KL / top-1 agreement 9.3e-3 / 96.5% on a 113-token prompt and 1.7e-3 / 99.2% at ~8K tokens; needle
-  retrieval 3/3 at 43.8K tokens; long answers read for coherence; self-correction
-  markers ("wait", "hmm", "actually"...) 3.37 per 1K tokens against fp32's 4.53 and llama.cpp's 5.28 on the same 36
-  prompts (`bench/hesitation.py`).
-- Newer prompt GEMMs, first step. Bit-identical prompt logits: k_gemmL, which loads each weight slice once
-  (`SOLO_GN_L=0` goes back to k_gemmN), 64-token dense tiles (`SOLO_GN_D64=0`), and the lane-sliced IQ2 / IQ3_XXS experts
-  (D2L, `SOLO_D2L=0`; every value checked bit for bit at load). Expert tiles of at most 8 tokens run in k_gemmS
-  (`SOLO_ETINY=0` turns it off): the same fp16 partial sums as k_gemmN, the fp32 additions in another order. D2L's decode
-  kernels are fp32 regroupings too. Perplexity before -> after: 512-token chunks 2.2005 / 3.3865 -> 2.2022 / 3.3864, window
-  path (batch 8) 2.2012 / 3.3837 -> 2.2009 / 3.3856, 8192-token chunks 1.6908 / 2.7937 -> 1.6898 / 2.7928; needle 3/3 at 43.8K.
-- Newer prompt GEMMs, second step (128-token dense tiles, MTP catch-up, batch 2048). The fp16 quantities, the 16-product
-  partial sums and their grouping are unchanged.
-  - Bit-identical: the tiles themselves (`SOLO_GN_D128=0` turns them off) and the MTP catch-up that stores only K/V rows
-    and index keys (`SOLO_MTP_KV=0` runs the whole block).
-  - fp32 additions in another order: matrices whose K is split over more blocks (`SOLO_GN_KSD=0`, Q8_0 tiles
-    `SOLO_GN_Q128=0`) and the prompt's indexer scores (`SOLO_IDX_T=0`).
-  - The MTP input projection, used only to draft, now takes the half2 GEMM for long prompts as well.
-  - Prompts are read 2,048 tokens at a time (`SOLO_BATCH=1024` for the earlier size).
-
-  Perplexity before -> after: 512-token chunks 2.2022 / 3.3864 -> 2.2014 / 3.3893, window path 2.2009 / 3.3856 unchanged,
-  8192-token chunks 1.6898 / 2.7928 -> 1.6921 / 2.7941. Logits KL / top-1 agreement 0 / 100% at 113 tokens, 2.2e-3 / 100% at
-  ~8K. Needle 3/3 at 43.8K.
-- Decode attention in long contexts (`SOLO_ATTN_CELLS=0` restores the older split): a decode step reads about 2,050
-  selected cells per layer, and its work is split by those cells instead of by position, which left most of the card
-  idle in long contexts. fp32 throughout, the sums grouped differently; prompt reading and the first ~2K tokens are
-  bit-identical. A one-token step at 39K / 78K / 94K tokens takes 12.6 / 13.3 / 13.5 ms instead of 15.1 / 18.6 / 19.8.
-  Perplexity over 8192-token chunks on the window path, before -> after: 1.6904 / 2.7944 -> 1.6901 / 2.7948 (4-token
-  windows), 1.6901 / 2.7921 -> 1.6916 / 2.7944 (16-token windows). Logits KL / top-1 agreement at 8K tokens: 1.1e-3 /
-  100% (one token), 2.5e-3 / 99.2% (4), 1.4e-3 / 99.6% (16). Needle 3/3 at 43.8K and 4/4 at 94K.
-- Drafted tokens are accepted only when they match the model's own choice, but draft windows add up their floating-point
-  sums in a different order from single-token decoding, partly in half precision, so greedy text can occasionally differ
-  from a run without drafting. Draft lengths also depend on costs timed at load, so two server starts can differ too;
-  `SOLO_CALIBRATE=0` fixes the costs.
-- Decode hc chain (`SOLO_HC_TAIL=0` goes back to three launches): for windows of up to 8 tokens the hc post-norm, the
-  down_inject matvec and the up-mix run as one persistent kernel. fp32 throughout; bit-identical at one token; for 2-8
-  tokens the down_inject sums use the one-token grouping per column (an fp32 regrouping). Window-path perplexity (batch 8)
-  2.2003 / 3.3830 before, 2.2012 / 3.3837 after; prompt logits and greedy tokens identical.
-- Decode and verify-window GDN (`SOLO_GDN4=0` restores the older kernel): 4 threads per state column; the delta-rule sums
-  over the 128 state rows are 4 partial sums of 32 added in order (an fp32 regrouping of the same products). Perplexity
-  (batch 16, the window path) 2.2009 / 3.3852 before, 2.2021 / 3.3839 after; 200 greedy tokens identical after the 113-token
-  prompt, 195 of 200 after the 8K prompt; needle 3/3 at 43.8K.
-- Prompt attention (sparse, `SOLO_ATTN_S`) and prompt GDN (`SOLO_GDN2`) are fp32 regroupings of the same products
-  (outputs within 2-6e-7 relative rms of the older kernels). Perplexity over 8192-token chunks: 1.6923 / 2.6819 before,
-  1.6923 / 2.6802 after. Needle 3/3 at 43.8K.
-- Verify windows of 2-16 tokens, dense matrices (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS): half2 by default, chosen after
-  quality gates; `SOLO_HALF2=0` restores fp32. What is fp16:
-  - the activations, scaled per (column, 256-value block) by a power of two so the block's largest |x| is in [32, 64);
-  - per lane, two fp16 partial sums of 4 products each for every 8-weight group (bounded below 32768).
-
-  The weights decode exactly to fp16 integers. Block scales, Q4_K/Q5_K mins (with fp32 activation sums), the sums
-  across lanes and the row sums stay fp32. Gates: perplexity 2.1980 / 3.3841 (ggml-cuda-12 / vim9) against fp32
-  2.2004 / 3.3823 and llama.cpp 2.2022 ± 0.031 / 3.3880 ± 0.052; logits against fp32 on a 113-token prompt: top-1
-  98.2%, KL 1.0e-2 (llama.cpp's own logits are at KL 3.0e-2 from fp32); long answers coherent.
+- Weights are used as stored; dequantization matches llama.cpp for the types in the model (including IQ4_NL
+  for the PLE table). K/V cache is q8_0, as required by the operator; never q4_0/q5.
+- Single-token decode, experts, attention and GDN state use fp32 activations and fp32 accumulation.
+- Prompt reading uses half2 GEMMs after quality gates; `SOLO_GEMM_H2=0` restores fp32. The half2
+  decomposition self-check can be turned off separately with `SOLO_GEMM_H2_CHECK=0`.
+- A q8_1 activation-rounding helper (`q8_round`) exists as a test knob to emulate llama.cpp's
+  `mul_mat_vec_q` activation precision.
+- The bf16 row conversion was fixed to convert the stored half values correctly (it used to be a raw bit
+  shift).
+- The measured pinned-corpus PPL is unchanged at 5.5632; the speculative path is bit-identical to serial
+  decode. See [docs/SPLIT.md](docs/SPLIT.md) for the PPL and quality gates.
 
 ## Sampling
 
-- Temperature > 0: Gumbel-max over the kept tokens, the noise in fp64 from 52 random bits (u in [2^-53, 1 - 2^-53]),
-  an exact sample of the softmax (checked against it on real rows: `engine/tests/test_sample`, `bench/samp_check.py`).
-- Draft checking samples every window row with the same sampler (sample-and-match): a drafted token is kept only when it
-  equals the token sampled for its position. The logits it samples from can differ slightly from single-token decoding's
-  (see [Numerics](#numerics)).
+- Temperature > 0: Gumbel-max over the kept tokens, noise in fp64 from 52 random bits, an exact sample of the
+  softmax.
+- Draft checking samples every window row with the same sampler (sample-and-match): a drafted token is kept
+  only when it equals the token sampled for its position.
 
 ## Loop guard
 
-Server and sampler side, on the request's generated tokens only (the prompt never counts).
+Server and sampler side, on the request's generated tokens only (the prompt never counts). The detector looks
+for three or more verbatim copies of a recent span (3-gram index, within 4K tokens). Modes:
 
-- Detector (~0.4 us per token): at each generated position, the last 32 tokens also end at an earlier position
-  (3-gram index, most recent of 32 candidates, within 4K tokens), and the text is exactly periodic with that distance
-  for max(2 x period, 256) tokens, i.e. three or more verbatim copies. Zero detections on 36 normal answers x 3
-  setups, long 14-40K-token reasoning, and real repetitive code and markdown tables (~356K tokens).
-- `loop_guard` per request: a string, or an object with `mode`, `escalate` and detector fields (`span`, `min_rep`,
-  `window`, `mult`, `base`, `allowed`, `decay`). Server default `--loop-guard nudge --loop-escalate 8192` (env
-  `SOLO_LOOP_GUARD`, `SOLO_LOOP_ESCALATE`). Modes:
-  - `off`: nothing runs, the plain engine (byte-identical);
-  - `report`: `loop_detected` and `loop_stats` in the response, output unchanged;
-  - `nudge`: after a detection, a DRY-style penalty mult x base^(min(m, 24) - 4) (1.0, 1.75) on the one token that
-    would extend the loop while the last m >= 4 tokens follow the period; it lapses 512 tokens after the loop
-    breaks. With `escalate` > 0, a loop still going that many tokens after detection, or detected again, ends the
-    reasoning block (or stops the answer with `finish_reason: "loop"` outside reasoning);
-  - `end_reasoning`: inside reasoning, emit `</think>` at detection and let the model answer; outside, stop;
-  - `stop`: end with `finish_reason: "loop"`.
-- With drafting: the guard state is computed from the token history at every position, verify rows included, so a draft
-  window gets the same penalties as one-token decoding. With no detection the output is byte-identical to `off`
-  (36/36 answers, `SOLO_CALIBRATE=0` for repeatable drafting).
-- Known limit: text that is asked to repeat verbatim ("write this line 150 times") is flagged after ~22 copies; send
-  `"loop_guard": "off"` for such requests. Speed benchmarks run with the guard off.
+- `off`: nothing runs, the plain engine;
+- `report`: `loop_detected` and `loop_stats` in the response, output unchanged;
+- `nudge` (default): after a detection, a DRY-style penalty on the token that would extend the loop; with
+  `escalate` (default 8192), a loop still going that many tokens after detection ends the reasoning block (or
+  stops the answer with `finish_reason: "loop"` outside reasoning);
+- `end_reasoning`: inside reasoning, emit `</think>` at detection and let the model answer; outside, stop;
+- `stop`: end with `finish_reason: "loop"`.
 
-## Layout
+Text that is asked to repeat verbatim is flagged after ~22 copies; send `"loop_guard": "off"` for such
+requests. Speed benchmarks run with the guard off. With drafting, the guard state is computed from the token
+history at every position, verify rows included.
+
+## Environment switches
+
+The switches that matter for this fork:
+
+| switch | default | what |
+| --- | --- | --- |
+| `SOLO_SPLIT_PIPE` | `1` | cross-card speculative pipeline; `0` disables it |
+| `SOLO_SPLIT_LOOKUP` | `1` | n-gram lookup drafting on the split path; `0` disables it |
+| `SOLO_SPLIT_MTP` | `0` | load the MTP block on the last stage (opt-in; no net gain measured) |
+| `SOLO_TIMING_LOG` | `1` | per-request timing line in the journal; `0` disables it |
+| `SOLO_NGRAM` | `ram` | `ssd` leaves the n-gram/PLE tables on the drive; the homelab unit sets `ssd` |
+| `SOLO_GEMM_H2` | `1` | half2 prompt GEMM; `0` restores fp32 (the homelab unit sets `0`) |
+| `SOLO_GEMM_H2_CHECK` | inherits `SOLO_GEMM_H2` | half2 decomposition self-check at load; `0` disables only the check |
+| `SOLO_IMAGE_MAX_TOKENS` | `1024` | image token budget (sets the max resolution of large images) |
+| `SOLO_MMPROJ` | unset | explicit mmproj path; otherwise the first `mmproj*.gguf` next to the model |
+| `SOLO_BATCH` | unset | prompt tokens per forward call (same as `--batch`) |
+| `SOLO_LOOP_GUARD` | `nudge` | server default for the loop guard |
+| `SOLO_LOOP_ESCALATE` | `8192` | nudge: tokens before a detected loop ends the reasoning |
+| `SOLO_HALF2` | `1` | half2 verify windows of 2-16 tokens; `0` restores fp32 |
+| `SOLO_GEMM_MIN` | `17` | GEMM vs matvec threshold in prompt reading (see the short-prefill experiment) |
+| `SOLO_PROF`, `SOLO_VTIME`, `SOLO_DBG_PIPE` | unset | diagnostic timers (forward profile, vision phases, pipeline steps) |
+
+The upstream single-card switches (`SOLO_*` for GEMM tiles, attention, indexer, MTP and the loop guard) still
+exist in the engine; `engine/build/solo_cli` runs it without the server.
+
+## Repository layout
 
 | path | what |
 | --- | --- |
-| `engine/src/` | the engine: GGUF loader, kernels, forward pass, drafting, sampling, C API (`libsolo_api.so`) |
-| `engine/tests/`, `engine/tools/` | kernel tests and microbenchmarks; `solo_cli`; `ref_llama` and `cmp_logits.py` for comparing with llama.cpp |
+| `engine/src/` | the engine: GGUF loader, kernels, forward pass, layer split (`split_api.cpp`), vision (`vision.cu`), drafting, sampling, C API (`libsolo_api.so`) |
+| `engine/tests/`, `engine/tools/` | kernel tests and microbenchmarks; `solo_cli`; `solo_split`; `test_vision`; `dump_img_embd` |
 | `engine/third_party/ggml/` | ggml's `ggml-common.h` (block layouts and grid tables), MIT |
 | `engine/data/` | the MTP draft vocabulary |
-| `neo`, `setup/` | the `./neo` command: setup, start and stop, doctor, update |
-| `server/` | the OpenAI-compatible server: `solo_server.py` (one card), `multi_gpu_server.py` (several), `pool.py` (routing and handover), its tests, and `run.sh` |
-| `release/` | how the ready-made engine is built and packed, and its notice |
-| `bench/` | speed, perplexity and quality scripts (settings in `bench/env.sh`), texts, the draft corpus and raw results |
-| `bench/charts/` | the scripts that draw the images in `docs/images/` (`unity_charts.py` for the ones on this page) |
-| `docs/` | `UNITY-PLAN.md`: how the several-card server works, and every measurement behind it |
+| `server/solo_server.py` | the OpenAI-compatible server, including the two-card split, vision, image cache and request timing |
+| `server/vision_pre.py` | Pillow-compatible bicubic preprocess and image token sizing |
+| `server/tool_calls.py`, `server/serving.py` | tool-call parsing and request/stream helpers |
+| `deploy/neo-server.service` | the homelab systemd unit (copy of `/etc/systemd/system/neo-server.service`) |
+| `bench/split/` | standalone harnesses that link `libsolo_api` (split decode/draft and prefill) |
+| `docs/SPLIT.md` | layer-split measurements, experiment history and negative results |
+| `docs/VISION-PORT.md` | vision contract, validation, optimization history and production measurements |
+| `docs/UNITY-PLAN.md` | the upstream multi-card/server design |
+| `neo`, `setup/`, `release/` | upstream setup/update tooling for the single-card/multi-card path |
+| `bench/` | upstream speed, perplexity and quality scripts, texts, corpus and results |
 
-The bench scripts read their paths from the environment (`bench/env.sh`): `NEO_MODEL`, `PYTHON`, `CUDA_HOME`,
-`BENCH_PY` (the path to upstream Scream-P100's `bench/bench.py`), `STRATA_DIR` (the Strata v0.2.9 checkout bench.py
-reads its texts from), `LLAMA_CPP_BIN` (llama.cpp's `build/bin`, for `bench/llama_ref.sh` and
-`bench/ppl_compare.sh`), `NEO_DATA` (token files for the precision gates) and `NEO_OUT` (results).
+## Benchmark harnesses
 
-The images are drawn by `bench/charts/unity_charts.py` (`python bench/charts/unity_charts.py`). It needs Pillow
-and the Windows fonts Georgia and Consolas; set `BENCH_FONTS` to the folder holding them if it is not
-`C:\Windows\Fonts`.
+`bench/split/test_split_draft.cpp` and `bench/split/bench_prefill.cpp` are standalone C++ harnesses that call
+the `solo_split_*` C API directly. They link `libsolo_api`:
+
+```bash
+g++ -O2 -std=c++17 bench/split/test_split_draft.cpp \
+  -Lengine/build -lsolo_api -Wl,-rpath,"$PWD/engine/build" -o bench/split/test_split_draft
+g++ -O2 -std=c++17 bench/split/bench_prefill.cpp \
+  -Lengine/build -lsolo_api -Wl,-rpath,"$PWD/engine/build" -o bench/split/bench_prefill
+```
+
+Usage:
+
+```bash
+SPLIT=20 ./bench/split/test_split_draft MODEL.gguf IDS.txt 200 200 1 out.ids
+SPLIT=20 ./bench/split/bench_prefill MODEL.gguf IDS.txt
+```
+
+`IDS.txt` is a text file of token ids (one per line); both harnesses use seed 42 and greedy decoding.
+`test_split_draft` takes `PROMPT_N GEN_N DRAFT(0/1) [OUT.ids]`, verifies that drafting returns the same ids
+and prints prefill/decode speed and draft statistics. `bench_prefill` sweeps chunk sizes 26, 64, 128, 256,
+512, 1024 and 2048. `SPLIT` selects the layer-split boundary (17 if unset).
 
 ## Credits
 
-- [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp): the GGUF format and the quantization formats Project Neo
-  reads, and the reference it is checked against. One header, `ggml-common.h`, is borrowed for the block layouts and
-  grid tables (MIT, attributed in `engine/third_party/ggml/` and `THIRD_PARTY.md`).
-- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab): the GSQ-RCO quantization and the IQ3_XXS file.
-- [Qwen](https://huggingface.co/Qwen): the Qwen4-35B-A3B model.
-- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100): `bench.py`, used for every speed number here, and
-  the q4e engine in the 2-card comparison.
+- [JahadTK](https://github.com/JahadTK) — Project Neo 0.5.0, the engine, server and original measurements; this
+  fork keeps the original commit history and MIT copyright notice.
+- [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) — the GGUF format and the quantization formats
+  Project Neo reads, and the reference it is checked against. One header, `ggml-common.h`, is borrowed for the
+  block layouts and grid tables (MIT, attributed in `engine/third_party/ggml/` and `THIRD_PARTY.md`).
+- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) — the GSQ-RCO quantization and the upstream IQ3_XXS reference file.
+- [Qwen](https://huggingface.co/Qwen) — the Qwen4-35B-A3B model.
+- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) — `bench.py`, used by the upstream speed
+  measurements.
 - The r/P100Users community, for the name.
 
 ## Licence
 
-MIT, see `LICENSE`. The ready-made engine contains NVIDIA's CUDA runtime, which stays under NVIDIA's terms (`release/NOTICE.txt`). Third-party material is listed in `THIRD_PARTY.md`.
+MIT, see [LICENSE](LICENSE). The original copyright notice stays; this fork adds changes under the same
+licence. The ready-made engine contains NVIDIA's CUDA runtime, which stays under NVIDIA's terms
+(`release/NOTICE.txt`). Third-party material is listed in `THIRD_PARTY.md`.
