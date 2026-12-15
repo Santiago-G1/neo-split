@@ -317,6 +317,8 @@ class SplitEngine:
         L.solo_split_force.restype = ctypes.c_int
         L.solo_split_force.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.solo_split_request.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        L.solo_split_draft.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.solo_split_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         L.solo_split_reset.argtypes = [ctypes.c_void_p]
         L.solo_split_close.argtypes = [ctypes.c_void_p]
         L.solo_split_ctx.restype = ctypes.c_int
@@ -388,7 +390,7 @@ class SplitEngine:
         return self.L.solo_split_force(self.h, tok)
 
     def draft(self, on):
-        pass
+        self.L.solo_split_draft(self.h, 1 if on else 0)
 
     def sys_end(self, n):
         pass
@@ -409,7 +411,9 @@ class SplitEngine:
         return [0] * 9
 
     def stats(self):
-        return [0] * 4
+        s = (ctypes.c_long * 4)()
+        self.L.solo_split_draft_stats(self.h, s)
+        return list(s)
 
     def kv(self):
         return None
