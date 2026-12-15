@@ -1,0 +1,21 @@
+# Project Neo en producción (corte del 2026-12-14). Sustituye a llama-server en el puerto 8080
+# para que Bifrost, Hermes (vía Bifrost) y gpupanel no cambien de URL.
+# Rollback: systemctl stop neo-server && systemctl start llama-server.
+[Unit]
+Description=Project Neo server (OpenAI-compatible, layer split 17/23)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+WorkingDirectory=/root/neo/Project-Neo
+Environment=SOLO_NGRAM=ssd
+Environment=SOLO_GEMM_H2=0
+ExecStart=/root/neo/venv/bin/python server/solo_server.py /var/lib/llama/models/qwen4/sc117-abl-UD-IQ4_XS-00001-of-00002.gguf --host 0.0.0.0 --port 8080 --ctx 294912 --batch 2048 --layer-split 20 --no-mtp --no-lookup --no-key-on-network
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=600
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
