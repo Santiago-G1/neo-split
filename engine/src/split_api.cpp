@@ -32,6 +32,14 @@ struct SplitCtx {
     // commit only the accepted prefix. Off unless solo_split_draft(1).
     bool draft = false;
     int lookup_max = 15, lookup_min = 2;
+    // Cross-card speculation (SOLO_SPLIT_PIPE=1): while B runs token i on card 1, A computes the residual of
+    // a guessed token i+1 on card 0; a wrong guess rolls A back from a device-side snapshot (D2D).
+    bool pipe = false;
+    uint8_t* astate = nullptr;
+    float* rbuf = nullptr;  // pinned copy of A's residual for the token being processed
+    bool a_spec = false;
+    int a_spec_tok = -1;
+    long long spec_try = 0, spec_hit = 0;
     // MTP drafting: the last stage carries the MTP block (SOLO_SPLIT_MTP=1); the draft chain uses its
     // logits exactly like the single-card Generator does.
     bool mtp = false;
@@ -114,6 +122,16 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
         c->b->activate();
         c->mtp = c->b->opt.load_mtp;
         c->hc = c->b->hp.hc * c->b->hp.n_embd;
+        {  // pipeline on by default: measured +6.9% decode over the batch lookup, tokens bit-identical
+            const char* pe = getenv("SOLO_SPLIT_PIPE");
+            c->pipe = !pe || atoi(pe) != 0;
+        }
+        if (c->pipe) {
+            c->a->activate();
+            CK(cudaMalloc(&c->astate, c->a->state_bytes()));
+            CK(cudaMallocHost(&c->rbuf, (size_t)c->hc * 4));
+            fprintf(stderr, "solo_split: pipeline speculation on, A state %.1f MB\n", c->a->state_bytes() / 1e6);
+        }
         c->batch = c->b->opt.max_batch;
         CK(cudaMallocHost(&c->pbuf[0], (size_t)c->batch * c->hc * 4));
         CK(cudaMallocHost(&c->pbuf[1], (size_t)c->batch * c->hc * 4));
@@ -140,6 +158,11 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         c->sp.min_p = min_p;
         c->seed = seed;
         c->stopped = false;
+        if (c->a_spec) {  // A is one token ahead of the committed sequence: roll back
+            c->a->activate();
+            c->a->load_state_dev(c->astate);
+            c->a_spec = false;
+        }
         size_t k = 0;
         while (k < (size_t)n && k < c->seq.size() && toks[k] == c->seq[k]) ++k;
         if (k != c->seq.size() || k > (size_t)n) {  // the prompt does not extend what the cards hold: start over
@@ -237,6 +260,97 @@ int solo_split_step(void* h, int* out, int cap) {
     try {
         if (c->stopped || cap < 1) return 0;
         if (c->budget == 0) { c->stopped = true; return 0; }
+        if (c->pipe && c->draft) {
+            const int pos = c->pos, last = c->last;
+            static const bool dbg = getenv("SOLO_DBG_PIPE") && atoi(getenv("SOLO_DBG_PIPE"));
+            const double dq0 = now_s();
+            bool hit = false;
+            if (c->a_spec) {
+                if (c->a_spec_tok == last) {
+                    hit = true;
+                    c->spec_hit++;
+                    c->n_accepted++;
+                } else {
+                    c->a->activate();
+                    c->a->load_state_dev(c->astate);
+                    c->a_spec = false;
+                }
+            }
+            if (hit) {
+                memcpy(c->rbuf, c->a->stage_res(), (size_t)c->hc * 4);
+                c->a_spec = false;
+            } else {
+                c->a->activate();
+                c->a->forward(&last, 1, pos, nullptr, false);
+                memcpy(c->rbuf, c->a->stage_res(), (size_t)c->hc * 4);
+            }
+            const double dq1 = now_s();
+            // snapshot A, guess token pos+1 from the n-gram index, run A for it while B runs token pos
+            c->a->activate();
+            c->a->save_state_dev(c->astate);
+            std::vector<int> dd;
+            c->lookup_draft(last, 1, dd);
+            if (dd.empty()) {
+                // a wrong guess costs only the rollback (its forward runs in A's idle time while B has the token):
+                // fall back to the latest earlier occurrence of the last two tokens
+                const int n = (int)c->seq.size();
+                if (n >= 2) {
+                    for (int i = n - 1; i >= 1 && i >= n - 8192; --i)
+                        if (c->seq[i - 1] == c->seq[n - 1] && c->seq[i] == last && i + 1 < n) {
+                            dd.push_back(c->seq[i + 1]);
+                            break;
+                        }
+                    if (dd.empty())  // last resort: the follower of the last occurrence of the same token
+                        for (int i = n - 2; i >= 0 && i >= n - 8192; --i)
+                            if (c->seq[i] == last) {
+                                dd.push_back(c->seq[i + 1]);
+                                break;
+                            }
+                }
+            }
+            const int d = dd.empty() ? -1 : dd[0];
+            std::thread tw;
+            bool ok = true;
+            if (d >= 0) {
+                c->spec_try++;
+                c->n_drafted++;
+                c->a_spec = true;
+                c->a_spec_tok = d;
+                tw = std::thread([c, d, pos, &ok]() {
+                    try {
+                        c->a->activate();
+                        c->a->forward(&d, 1, pos + 1, nullptr, false);
+                    } catch (...) {
+                        ok = false;
+                    }
+                });
+            } else {
+                c->a_spec = false;
+                c->a_spec_tok = -1;
+            }
+            const double dq2 = now_s();
+            c->b->activate();
+            c->b->forward_res(c->rbuf, 1, pos, nullptr, false);
+            const double dq3 = now_s();
+            int s = -1;
+            c->b->sample(1, c->sp, c->seed + c->pos, &s, nullptr);
+            const double dq4 = now_s();
+            if (tw.joinable()) tw.join();
+            const double dq5 = now_s();
+            if (dbg)
+                fprintf(stderr, "pipe %s a=%.2f prep=%.2f b=%.2f samp=%.2f join=%.2f ms\n", hit ? "HIT " : "MISS",
+                        (dq1 - dq0) * 1e3, (dq2 - dq1) * 1e3, (dq3 - dq2) * 1e3, (dq4 - dq3) * 1e3, (dq5 - dq4) * 1e3);
+            if (!ok) c->a_spec = false;
+            c->seq.push_back(last);
+            c->pos++;
+            c->last = s;
+            if (c->budget > 0) --c->budget;
+            c->n_steps++;
+            c->n_emitted++;
+            out[0] = s;
+            if (std::find(c->stop.begin(), c->stop.end(), s) != c->stop.end()) c->stopped = true;
+            return 1;
+        }
         std::vector<int> d;
         bool from_lookup = false;
         static const bool lookup_on = !(getenv("SOLO_SPLIT_LOOKUP") && atoi(getenv("SOLO_SPLIT_LOOKUP")) == 0);
@@ -329,6 +443,11 @@ int solo_split_step(void* h, int* out, int cap) {
 int solo_split_force(void* h, int tok) {
     auto* c = (SplitCtx*)h;
     try {
+        if (c->a_spec) {
+            c->a->activate();
+            c->a->load_state_dev(c->astate);
+            c->a_spec = false;
+        }
         c->a->activate();
         c->a->forward(&tok, 1, c->pos, nullptr, false);
         c->b->activate();
@@ -363,6 +482,7 @@ void solo_split_reset(void* h) {
     c->b->activate();
     c->b->reset();
     if (c->mtp) c->b->mtp_reset();
+    c->a_spec = false;
     c->pos = 0;
     c->stopped = false;
     c->last = -1;

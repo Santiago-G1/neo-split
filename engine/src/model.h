@@ -112,6 +112,9 @@ public:
     size_t state_bytes() const;
     void save_state(uint8_t* host);
     void load_state(const uint8_t* host);
+    // same snapshot to/from device memory (D2D): rollback of a speculative forward on a stage
+    void save_state_dev(uint8_t* dev);
+    void load_state_dev(const uint8_t* dev);
     void rollback(int pos);  // K/V streaming: the sequence goes on from token pos, earlier than its end
     // Conversations (K/V streaming only). The running sequence owns pages of the store (pages.h). park_seq writes out what is only in
     // VRAM and hands the pages over: the first `pos` tokens of the sequence are then complete in them. resume_seq goes on from token

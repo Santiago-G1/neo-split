@@ -1105,6 +1105,22 @@ void Model::load_state(const uint8_t* h) {
     CK(cudaStreamSynchronize(im->st));
 }
 
+void Model::save_state_dev(uint8_t* d) {
+    for (auto& p : state_parts(*this)) {
+        CK(cudaMemcpyAsync(d, p.p, p.n, cudaMemcpyDeviceToDevice, im->st));
+        d += p.n;
+    }
+}
+void Model::load_state_dev(const uint8_t* d) {
+    for (auto& p : state_parts(*this)) {
+        CK(cudaMemcpyAsync(p.p, d, p.n, cudaMemcpyDeviceToDevice, im->st));
+        d += p.n;
+    }
+    im->last_V = hp.n_vocab;
+    im->last_draft = false;
+    CK(cudaStreamSynchronize(im->st));
+}
+
 void Model::reset() {
     const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
     int n_recr = 0;
