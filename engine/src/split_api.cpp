@@ -502,6 +502,8 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         const int n0 = (int)k;
         const int* tk = toks + n0;
         const int tn = n - n0;
+        struct PeriodSnap { int pos, slot; Hash128 hash; };
+        std::vector<PeriodSnap> periods;
         static const int sub_n = env_int("SOLO_SPLIT_SUBCHUNK", 3);
         static const int sub_min = env_int("SOLO_SPLIT_SUBCHUNK_MIN", 384);
         static const int sub_max = env_int("SOLO_SPLIT_SUBCHUNK_MAX", 768);
@@ -523,6 +525,27 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->b->forward_res(c->a->stage_res(), tn, n0, nullptr, false);
             if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk, tn, n0);
         } else {
+            static const int period_chunks = env_int("SOLO_SPLIT_SNAP_PERIOD", 4);
+            const int num_chunks = (tn + chunk - 1) / chunk;
+            if (tn > batch && c->snap_hash && c->snap_kv && c->snap_n > 1 && period_chunks > 0 && num_chunks > period_chunks) {
+                int maxper = c->snap_n - 1, stride = period_chunks;
+                while ((num_chunks - 1) / stride > maxper) ++stride;
+                size_t hp = (size_t)n0;
+                Hash128 hh = c->seq_h;
+                for (int ch = stride; ch < num_chunks; ch += stride) {
+                    const size_t pos = (size_t)n0 + (size_t)ch * (size_t)chunk;
+                    if (pos >= (size_t)n) break;
+                    for (size_t q = hp; q < pos; ++q)
+                        hash_token(hh, q, toks[q], c->img_spans, c->salt_valid, c->salt_hi, c->salt_lo);
+                    hp = pos;
+                    const int slot = c->snap_next++ % c->snap_n;
+                    c->snap_pos[slot] = (size_t)-1;
+                    c->kv_ok[slot].store(0, std::memory_order_relaxed);
+                    c->kv_a[slot].drop();
+                    c->kv_b[slot].drop();
+                    periods.push_back({(int)pos, slot, hh});
+                }
+            }
             struct Item { int slot, pos, count; };
             std::mutex mu;
             std::condition_variable cv;
@@ -540,6 +563,8 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                         freeq.pop_front();
                     }
                     c->a->activate();
+                    for (const auto& pr : periods)
+                        if (pr.pos == n0 + p) c->a->save_state_dev(c->snap_a[pr.slot]);
                     kv_before_write(c, true, n0 + p, m);
                     c->a->forward(tk + p, m, n0 + p, nullptr, false);
                     memcpy(c->pbuf[slot], c->a->stage_res(), (size_t)m * c->hc * 4);
@@ -568,6 +593,8 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 c->b->activate();
                 kv_before_write(c, false, it.pos, it.count);
                 c->b->forward_res(c->pbuf[it.slot], it.count, it.pos, nullptr, false);
+                for (const auto& pr : periods)
+                    if (pr.pos == it.pos + it.count) c->b->save_state_dev(c->snap_b[pr.slot]);
                 if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk + (it.pos - n0), it.count, it.pos);
                 {
                     std::lock_guard<std::mutex> lk(mu);
@@ -582,6 +609,14 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         c->seq.insert(c->seq.end(), toks + n0, toks + n);
         c->pos = n;
         kv_prune_dead(c);
+        for (const auto& pr : periods) {
+            const int slot = pr.slot;
+            c->snap_pos[slot] = (size_t)pr.pos;
+            c->snap_h[slot] = pr.hash;
+            c->snap_img[slot] = cur_has_img ? 1 : 0;
+            c->snap_ts[slot] = ++c->snap_clock;
+            kv_save_snapshot(c, slot, (size_t)pr.pos);
+        }
         if (c->snap_n > 0) {  // the end of a prompt is where the next prompt most likely shares its prefix
             const int slot = c->snap_next++ % c->snap_n;
             c->snap_pos[slot] = (size_t)n;
