@@ -1048,6 +1048,10 @@ class Handler(BaseHTTPRequestHandler):
             return dict(base, choices=[{"index": 0, "delta": delta, "finish_reason": finish} if chat else
                                        {"index": 0, "text": delta, "finish_reason": finish}])
 
+        # keepalive while the request waits for the card or the prompt is read
+        if stream:
+            client.ping = (lambda: chunk({})) if chat else (lambda: chunk(""))
+
         def emit(kind, *v):
             if kind == "call":
                 client.send(chunk({"tool_calls": [dict(v[1], index=v[0])]}))

@@ -8,7 +8,7 @@ import threading
 import time
 from collections import deque
 
-PING = 10.0  # seconds of silence after which a stream sends a comment, so that clients and proxies do not time out
+PING = 10.0  # seconds of silence after which a stream sends a keepalive, so that clients and proxies do not time out
 
 
 class Gone(Exception):
@@ -90,6 +90,10 @@ class Client:
         self.done = threading.Event()
         self.on_gone = None
         self.progress = None  # a function that gives the next progress chunk, or None
+        # A keepalive chunk the request sets (an empty delta): SSE comments keep
+        # proxies happy but clients that count chunks for their stale detector
+        # (Hermes: "SSE pings but no chunks") ignore them and kill the stream.
+        self.ping = None
 
     def gone(self):
         if not self.left:
@@ -127,7 +131,10 @@ class Client:
                     if c:
                         self.send(c)
                     elif time.time() - self.last > PING:
-                        self.write(b": waiting\n\n")
+                        if self.ping:
+                            self.send(self.ping())
+                        else:
+                            self.write(b": waiting\n\n")
                 except Gone:
                     pass
             if self.gone():
