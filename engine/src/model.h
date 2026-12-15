@@ -83,6 +83,10 @@ public:
     void forward_res(const float* res_host, int T, int pos0, float* logits_host, bool all_logits);
     // The residual of the last forward call, on pinned host memory (T * hc * n_embd floats); the first stage's output.
     const float* stage_res() const;
+    // Vision: decoder rows (n_tok * n_embd floats, host) take the place of the token embeddings of the
+    // positions [pos0, pos0 + n_tok) in the forward calls that cover them (the prefill chunk that does).
+    void set_image(int pos0, int n_tok, const float* rows);
+    void clear_image();
     // copy the last head output (opt.logit_rows rows, the last call's logits) to host
     void last_logits(float* out);
     // SOLO_NGRAM=ssd: ask the disk for the n-gram rows of tokens [pos, pos + T) of a sequence (returns at once)

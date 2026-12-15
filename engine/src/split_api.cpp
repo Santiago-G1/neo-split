@@ -2,6 +2,7 @@
 // No MTP, no drafting, no parking: those stay in the single-card Generator.
 #include "model.h"
 #include "sample.h"
+#include "vision.h"
 #include "util.h"
 
 #include <algorithm>
@@ -27,6 +28,7 @@ struct SplitCtx {
     bool stopped = false;
     float* pbuf[2] = {nullptr, nullptr};  // pinned residual, two chunks in flight
     int hc = 0, batch = 0;
+    std::unique_ptr<Vision> vis;  // the projector of the first stage, opened on first use
 };
 
 extern "C" {
@@ -226,6 +228,65 @@ void solo_split_close(void* h) {
     if (c->pbuf[0]) cudaFreeHost(c->pbuf[0]);
     if (c->pbuf[1]) cudaFreeHost(c->pbuf[1]);
     delete c;
+}
+
+
+// ---- vision: the mmproj runs on card 0 (the first stage, which also embeds), the rows go to its x0
+
+int solo_split_vision_open(void* h, const char* mmproj) {
+    auto* c = (SplitCtx*)h;
+    try {
+        if (!c->vis) c->vis.reset(new Vision(mmproj, 0));
+        // warm-up: runs every kernel once on a small grey image, so a broken projector fails at startup and the
+        // first real request does not pay the module load
+        {
+            const int nx = 256, ny = 256;
+            const int n_tok = c->vis->n_tokens(nx, ny);
+            std::vector<float> planar((size_t)3 * nx * ny, 0.f);  // (0.5 - 0.5) / 0.5 = 0
+            std::vector<float> rows((size_t)n_tok * c->vis->n_embd());
+            const double t0 = now_s();
+            c->vis->encode(planar.data(), nx, ny, rows.data());
+            double mn = 1e30, mx = -1e30;
+            for (float v : rows) { if (v < mn) mn = v; if (v > mx) mx = v; }
+            fprintf(stderr, "solo: vision warm-up %dx%d -> %d rows in %.0f ms (%.3f..%.3f)\n", nx, ny, n_tok,
+                    (now_s() - t0) * 1e3, mn, mx);
+        }
+        c->a->activate();
+        return c->vis->n_embd();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_split_vision_open: %s\n", e.what());
+        return -1;
+    }
+}
+
+int solo_split_vision_tokens(void* h, int nx, int ny) {
+    auto* c = (SplitCtx*)h;
+    return c->vis ? c->vis->n_tokens(nx, ny) : -1;
+}
+
+int solo_split_vision_encode(void* h, const float* planar, int nx, int ny, float* rows) {
+    auto* c = (SplitCtx*)h;
+    if (!c->vis) return -1;
+    try {
+        c->vis->encode(planar, nx, ny, rows);
+        c->a->activate();
+        return c->vis->n_tokens(nx, ny);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_split_vision_encode: %s\n", e.what());
+        return -1;
+    }
+}
+
+void solo_split_set_image(void* h, int pos0, int n_tok, const float* rows) {
+    auto* c = (SplitCtx*)h;
+    c->a->activate();
+    c->a->set_image(pos0, n_tok, rows);
+}
+
+void solo_split_clear_image(void* h) {
+    auto* c = (SplitCtx*)h;
+    c->a->activate();
+    c->a->clear_image();
 }
 
 }  // extern "C"

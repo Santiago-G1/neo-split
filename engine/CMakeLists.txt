@@ -46,6 +46,7 @@ set(SOLO_SRC
   src/sample.cu
   src/gen.cpp
   src/model.cu
+  src/vision.cu
 )
 add_library(solo STATIC ${SOLO_SRC})
 target_include_directories(solo PUBLIC src)
@@ -76,6 +77,9 @@ if(LLAMA_DIR AND EXISTS "${LLAMA_DIR}/build/bin/libggml-base.so")
   target_link_libraries(ref_llama PRIVATE llama ggml ggml-base)
   set_target_properties(ref_llama PROPERTIES BUILD_RPATH "${LLAMA_DIR}/build/bin;${CUDAToolkit_LIBRARY_DIR}")
 endif()
+
+add_executable(test_vision tools/test_vision.cpp)
+target_link_libraries(test_vision PRIVATE solo)
 
 add_executable(bench_mv tests/bench_mv.cu)
 target_link_libraries(bench_mv PRIVATE solo)

@@ -9,8 +9,10 @@ rendered with reasoning_effort (off / low / high / xhigh).
 usage: solo_server.py MODEL.gguf [--port 8094] [--ctx 65536] [--reasoning-effort xhigh] [--no-mtp] [--no-lookup]
 """
 import argparse
+import base64
 import ctypes
 import hashlib
+import io
 import json
 import os
 import signal
@@ -326,11 +328,45 @@ class SplitEngine:
             raise EngineError("the two-card layer split could not be opened (see the server log)")
         self.n_ctx = L.solo_split_ctx(self.h)
         self.n_batch = L.solo_split_batch(self.h)
+        L.solo_split_vision_open.restype = ctypes.c_int
+        L.solo_split_vision_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        L.solo_split_vision_tokens.restype = ctypes.c_int
+        L.solo_split_vision_tokens.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        L.solo_split_vision_encode.restype = ctypes.c_int
+        L.solo_split_vision_encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                               ctypes.c_void_p]
+        L.solo_split_set_image.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        L.solo_split_clear_image.argtypes = [ctypes.c_void_p]
         self.out = (ctypes.c_int * 64)()
         self.can_share = False
         self.can_handover = False
         self.can_cancel = False
         self.can_progress = False
+        self.n_embd_vis = 0
+
+    def vision_open(self, mmproj):
+        r = self.L.solo_split_vision_open(self.h, mmproj.encode())
+        if r <= 0:
+            raise EngineError("the projector could not be loaded (see the server log)")
+        self.n_embd_vis = r
+        return r
+
+    def vision_tokens(self, nx, ny):
+        return self.L.solo_split_vision_tokens(self.h, nx, ny)
+
+    def vision_encode(self, planar, nx, ny, n_tok):
+        buf = (ctypes.c_float * (n_tok * self.n_embd_vis))()
+        r = self.L.solo_split_vision_encode(self.h, planar.ctypes.data_as(ctypes.c_void_p), nx, ny,
+                                            ctypes.cast(buf, ctypes.c_void_p))
+        if r != n_tok:
+            raise EngineError("the projector failed (see the server log)")
+        return buf
+
+    def set_image(self, pos, n, rows):
+        self.L.solo_split_set_image(self.h, pos, n, ctypes.cast(rows, ctypes.c_void_p))
+
+    def clear_image(self):
+        self.L.solo_split_clear_image(self.h)
 
     def request(self, stop, budget, mark):
         s = sorted(t for t in stop if t >= 0)
@@ -415,6 +451,12 @@ VOCAB = None
 EOG = set()
 TEMPLATE = None
 DEFAULTS = {}
+IMG_TOK = None   # the model's image placeholder id (qwen4exp.ple.image_token_id)
+VISION_OK = False  # the projector of the layer-split engine is loaded
+# Encoded images by sha256 of the bytes (plus the token budget): a chat that keeps its image in the history
+# would otherwise re-encode it on every turn (the layer split has no prefix reuse). Small LRU, ~5 MB each.
+VISION_CACHE = {}
+VISION_CACHE_MAX = 8
 
 
 def render(messages, effort, tools=None, add_generation_prompt=True):
@@ -527,11 +569,15 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         t0 = time.time()
         if p.get("_progress"):
             client.progress = p["_progress"](t0)
+        if p.get("_img"):
+            ENGINE.set_image(p["_img"]["pos"], p["_img"]["n"], p["_img"]["rows"])
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         client.progress = None
         while first == -3:
             client.check()
             ENGINE.cancel(False)  # meant for an earlier request; what was read is kept
+            if p.get("_img"):
+                ENGINE.set_image(p["_img"]["pos"], p["_img"]["n"], p["_img"]["rows"])
             first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         if first < 0:
             raise EngineError("reading the prompt failed (see the server log)")
@@ -650,6 +696,90 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     }
 
 
+# ---------------------------------------------------------------- vision (mmproj qwen3vl_merger)
+
+def image_parts(messages):
+    """The image parts of the request, in the order the template renders them."""
+    out = []
+    for m in messages or []:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            for item in c:
+                if isinstance(item, dict) and str(item.get("type", "")).startswith("image"):
+                    out.append(item)
+    return out
+
+
+def image_bytes(part):
+    u = part.get("image_url", part.get("image"))
+    if isinstance(u, (dict, str)) and isinstance(u, dict):
+        u = u.get("url")
+    if not isinstance(u, str):
+        raise RequestError("image: the part has no url")
+    if not u.startswith("data:"):
+        raise RequestError("image: only data: URLs are accepted (Neo does not fetch remote images)")
+    b64 = u.partition(",")[2]
+    try:
+        return base64.b64decode(b64)
+    except Exception:
+        raise RequestError("image: the base64 payload is invalid")
+
+
+def vision_rows(engine, data):
+    """Encode one image: (rows buffer, n_tok). The preprocess matches llama.cpp's mtmd."""
+    key = hashlib.sha256(data).hexdigest() + ":" + os.environ.get("SOLO_IMAGE_MAX_TOKENS", "1024")
+    hit = VISION_CACHE.pop(key, None)
+    if hit is not None:
+        VISION_CACHE[key] = hit  # refresh the LRU position
+        rows, n_tok = hit
+        print("vision: cache hit, %d tokens, encode skipped" % n_tok, file=sys.stderr, flush=True)
+        return rows, n_tok
+    import numpy as np
+    import vision_pre
+    from PIL import Image
+    try:
+        img = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+    except Exception as e:
+        raise RequestError(f"image: cannot decode ({e})")
+    max_tokens = int(os.environ.get("SOLO_IMAGE_MAX_TOKENS", "1024"))
+    t0 = time.time()
+    planar, nx, ny = vision_pre.preprocess(img, max_pixels=max_tokens * 32 * 32)
+    t1 = time.time()
+    n_tok = engine.vision_tokens(nx, ny)
+    if n_tok <= 0:
+        raise RequestError(f"image: {nx}x{ny} is not a size the projector accepts")
+    rows = engine.vision_encode(planar, nx, ny, n_tok)
+    print("vision: %dx%d -> %d tokens, preprocess %.0f ms, encode %.0f ms" %
+          (nx, ny, n_tok, (t1 - t0) * 1e3, (time.time() - t1) * 1e3), file=sys.stderr, flush=True)
+    VISION_CACHE[key] = (rows, n_tok)
+    while len(VISION_CACHE) > VISION_CACHE_MAX:
+        VISION_CACHE.pop(next(iter(VISION_CACHE)))
+    return rows, n_tok
+
+
+def inject_images(p, ids):
+    """Expand each image marker into its n_tok decoder rows' worth of ids and remember the rows."""
+    parts = image_parts(p.get("messages"))
+    if not parts:
+        return ids
+    if not VISION_OK or IMG_TOK is None:
+        raise RequestError("vision: no projector is loaded (or the model has no image marker)")
+    if len(parts) > 1:
+        raise RequestError("vision: one image per request in this build")
+    pos = [i for i, t in enumerate(ids) if t == IMG_TOK]
+    if len(pos) != len(parts):
+        raise RequestError(f"vision: the prompt has {len(pos)} image markers for {len(parts)} image parts")
+    rows, n_tok = vision_rows(WORKER.engine, image_bytes(parts[0]))
+    p["_img"] = {"pos": pos[0], "n": n_tok, "rows": rows}
+    return ids[:pos[0]] + [IMG_TOK] * n_tok + ids[pos[0] + 1:]
+
+
+def find_mmproj(model):
+    d = os.path.dirname(os.path.abspath(model))
+    cand = sorted(f for f in os.listdir(d) if f.startswith("mmproj") and f.endswith(".gguf"))
+    return os.path.join(d, cand[0]) if cand else None
+
+
 def chat_prompt(p):
     """(prompt ids, whether the answer starts inside the reasoning, tools or None, tool choice)"""
     effort = p.get("reasoning_effort")
@@ -674,6 +804,7 @@ def chat_prompt(p):
     except jinja2.TemplateError as e:
         raise RequestError(f"messages: {e}")
     ids = ENCODE(text)
+    ids = inject_images(p, ids)
     # how this prompt asks for a reply: the same tokens end every earlier prompt of the conversation
     k = text.rfind("<|im_start|>")
     p["_mark"] = ENCODE(text[k:]) if k >= 0 else []
@@ -1122,11 +1253,21 @@ def main(gpus=None):
     DEFAULTS["temp"] = float(kv.get("general.sampling.temp", 1.0))
     DEFAULTS["top_p"] = float(kv.get("general.sampling.top_p", 1.0))
     DEFAULTS["top_k"] = int(kv.get("general.sampling.top_k", 0))
+    global IMG_TOK, VISION_OK
+    IMG_TOK = kv.get("qwen4exp.ple.image_token_id", kv.get("clip.vision.image_token_id"))
     if ARGS.layer_split:
         eng = SplitEngine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, ARGS.layer_split)
         workers = [pool.Worker(0, 0, eng)]
         POOL = pool.Pool(workers, None)
         WORKER = workers[0]
+        mmproj = os.environ.get("SOLO_MMPROJ") or find_mmproj(ARGS.model)
+        if mmproj and IMG_TOK is not None:
+            try:
+                n = eng.vision_open(mmproj)
+                VISION_OK = True
+                print(f"solo: vision tower {os.path.basename(mmproj)} ({n} row dims)", flush=True)
+            except Exception as e:
+                print(f"solo: vision disabled: {e}", flush=True)
     else:
         cards = list(gpus) if gpus else [conf_gpu()]
         store = make_store(cards, ARGS)  # one store for every card, so a conversation can move between them
