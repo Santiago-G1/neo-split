@@ -6,3 +6,5 @@ bench/charts/out/
 .neo/
 neo.conf
 models/
+*.bak-*
+engine/tests/test_deq_gpu
