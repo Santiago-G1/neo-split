@@ -1219,6 +1219,8 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     // inputs: token embedding rows, PLE n-gram rows (both BF16, from the host maps) and the position, one upload
     const int E = hp.n_embd, NH = hp.ple_heads, D = hp.ple_dim;
     CK(cudaStreamSynchronize(st));  // the pinned staging buffer is reused
+    const double dbg_t0 = now_s();
+    static const int dbg_on = getenv("SOLO_DBG_EMBED") && atoi(getenv("SOLO_DBG_EMBED"));
     if (I.ngram_ssd) prefetch_rows(I.history.data(), pos0, T);  // all pages at once, so the copies below wait for one parallel read
     size_t rows[64];
     if (I.outer_f32) {
@@ -1233,6 +1235,7 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
                                 hpl + ((size_t)t * NH + h) * D);
         }
         *I.h_pos = pos0;
+        if (dbg_on) fprintf(stderr, "dbg embed host T=%d %.2f ms\n", T, (now_s() - dbg_t0) * 1e3);
         CK(cudaMemcpy(I.d_rows32, he, (size_t)T * E * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(I.d_rows32 + (size_t)I.max_T * E, hpl, (size_t)T * NH * D * 4, cudaMemcpyHostToDevice));
     } else {
@@ -1247,6 +1250,7 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
                                  hpl + ((size_t)t * NH + h) * D);
         }
         *I.h_pos = pos0;
+        if (dbg_on) fprintf(stderr, "dbg embed host T=%d %.2f ms\n", T, (now_s() - dbg_t0) * 1e3);
         // two copies of the rows in use: one copy over both areas would move max_batch embedding rows (4 MB at batch 1024, 8 MB
         // at 2048) on every decode step
         CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
@@ -1333,7 +1337,8 @@ void Model::last_logits(float* out) {
     CK(cudaStreamSynchronize(im->st));
 }
 
-void Model::forward_res(const float* res_host, int T, int pos0, float* logits_host, bool all_logits) {
+void Model::forward_res(const float* res_host, int T, int pos0, float* logits_host, bool all_logits,
+                        bool deferred) {
     Impl& I = *im;
     cudaStream_t st = I.st;
     const int HC = hp.hc * hp.n_embd;
@@ -1341,7 +1346,7 @@ void Model::forward_res(const float* res_host, int T, int pos0, float* logits_ho
         for (int c = 0; c < T; c += I.max_T) {
             const int n = std::min(I.max_T, T - c);
             forward_res(res_host + (size_t)c * HC, n, pos0 + c,
-                        all_logits ? logits_host + (size_t)c * hp.n_vocab : logits_host, all_logits);
+                        all_logits ? logits_host + (size_t)c * hp.n_vocab : logits_host, all_logits, deferred);
         }
         return;
     }
@@ -1358,7 +1363,7 @@ void Model::forward_res(const float* res_host, int T, int pos0, float* logits_ho
     I.last_V = hp.n_vocab;
     I.last_draft = false;
     I.skip_embed = true;
-    body(T, pos0, sparse, all_logits, false, false);
+    body(T, pos0, sparse, all_logits, false, deferred);
     I.skip_embed = false;
     CK(cudaStreamSynchronize(st));
     if (nlog <= opt.logit_rows && logits_host) memcpy(logits_host, I.h_logits, (size_t)nlog * hp.n_vocab * 4);
@@ -1972,7 +1977,8 @@ void Model::commit(int n) {
                   I.pend_b + o * hp.ssm_vh, I.pend_g + o * hp.ssm_vh, I.gdn_o, n, hp.ssm_kh, hp.ssm_vh, true, hp.eps,
                   st);
     }
-    ple_commit(I.pend_ple, layers[hp.ple_layer].ple_conv, I.ple_hist, n, hp.hc * hp.n_embd, st);
+    if (hp.ple_layer >= stage_begin && hp.ple_layer < stage_end)  // only the stage that owns the PLE layer
+        ple_commit(I.pend_ple, layers[hp.ple_layer].ple_conv, I.ple_hist, n, hp.hc * hp.n_embd, st);
 }
 
 const float* Model::h_rows_dev() const { return im->h_all; }
@@ -1988,8 +1994,10 @@ void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, 
     if (T > I.max_T) throw std::runtime_error("mtp_forward: too many tokens");
     const int E = hp.n_embd, HC = hp.hc * E;
     CK(cudaStreamSynchronize(st));
+    // the token embedding may be quantized (row_bytes/dequant like forward()), not BF16
     for (int t = 0; t < T; ++t)
-        memcpy(I.h_rows + (size_t)t * E, I.embd + (size_t)tokens[t] * E * 2, E * 2);
+        dequant_row_bf16(tok_embd->type, I.embd + (size_t)tokens[t] * row_bytes(tok_embd->type, E), E,
+                         I.h_rows + (size_t)t * E);
     *I.h_pos = pos0;
     CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(I.d_pos, I.h_pos, sizeof(int), cudaMemcpyHostToDevice, st));

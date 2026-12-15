@@ -6,6 +6,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -17,8 +18,67 @@
 
 using namespace solo;
 
+static inline uint64_t h3(int a, int b, int c) {
+    uint64_t x = (uint64_t)(uint32_t)a * 0x9E3779B97F4A7C15ull;
+    x ^= (uint64_t)(uint32_t)b * 0xC2B2AE3D27D4EB4Full + (x << 7);
+    x ^= (uint64_t)(uint32_t)c * 0x165667B19E3779F9ull + (x >> 5);
+    return x;
+}
+
 struct SplitCtx {
     std::unique_ptr<Model> a, b;
+    // Lookup drafting (the same proposal the single-card Generator makes): find an earlier occurrence of the
+    // last 3 tokens in seq, propose what followed it, verify last + the drafts in one batched forward, and
+    // commit only the accepted prefix. Off unless solo_split_draft(1).
+    bool draft = false;
+    int lookup_max = 15, lookup_min = 2;
+    // MTP drafting: the last stage carries the MTP block (SOLO_SPLIT_MTP=1); the draft chain uses its
+    // logits exactly like the single-card Generator does.
+    bool mtp = false;
+    int mtp_max = 3;
+    float mtp_gate = 0.7f;
+    double macc_s = 6, macc_t = 10;
+    std::unordered_map<uint64_t, std::vector<int>> idx3;
+    int indexed = 0;
+    long long n_steps = 0, n_drafted = 0, n_accepted = 0, n_emitted = 0;
+    // the single-card Generator's draft sizing: expected tokens / measured window cost
+    double acc_s = 5, acc_t = 10;
+    double cost[17] = {0, 25, 35, 45, 55, 65, 75, 85, 95, 105, 115, 125, 135, 145, 155, 165, 175};
+    int best_len(int avail, double a) const {
+        int best = 0;
+        double best_v = 1.0 / cost[1];
+        double e = 1.0, ak = 1.0;
+        for (int k = 1; k <= avail && k + 1 <= 16; ++k) {
+            ak *= a;
+            e += ak;
+            const double v = e / cost[k + 1];
+            if (v > best_v) { best_v = v; best = k; }
+        }
+        return best;
+    }
+    int lookup_draft(int ctx_last, int maxlen, std::vector<int>& d) {
+        d.clear();
+        const int n = (int)seq.size();
+        if (n < 3 || maxlen <= 0) return 0;
+        for (int i = std::max(indexed, 2); i < n; ++i) idx3[h3(seq[i - 2], seq[i - 1], seq[i])].push_back(i);
+        indexed = std::max(indexed, n);
+        auto tok = [&](int i) { return i == n ? ctx_last : seq[i]; };
+        auto it = idx3.find(h3(tok(n - 2), tok(n - 1), tok(n)));
+        if (it == idx3.end()) return 0;
+        int best = -1, best_m = 0;
+        const auto& v = it->second;
+        for (int k = (int)v.size() - 1, tried = 0; k >= 0 && tried < 32; --k, ++tried) {
+            const int e = v[k];
+            if (e >= n) continue;
+            int m = 0;
+            while (m < 64 && e - m >= 0 && n - m >= 0 && seq[e - m] == tok(n - m)) ++m;
+            if (m > best_m) { best_m = m; best = e; }
+        }
+        if (best < 0 || best_m < std::max(3, lookup_min)) return 0;
+        const int len = std::min({maxlen, n - 1 - best, 2 * best_m});
+        for (int i = 1; i <= len; ++i) d.push_back(seq[best + i]);
+        return (int)d.size();
+    }
     std::vector<int> stop;
     SampleParams sp;
     uint64_t seed = 0;
@@ -47,10 +107,12 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
         ob.device = 1;
         ob.layer_begin = split;
         ob.layer_end = -1;
+        ob.load_mtp = getenv("SOLO_SPLIT_MTP") && atoi(getenv("SOLO_SPLIT_MTP")) != 0;
         c->a.reset(new Model(path, oa));
         c->b.reset(new Model(path, ob));
         c->a->activate();
         c->b->activate();
+        c->mtp = c->b->opt.load_mtp;
         c->hc = c->b->hp.hc * c->b->hp.n_embd;
         c->batch = c->b->opt.max_batch;
         CK(cudaMallocHost(&c->pbuf[0], (size_t)c->batch * c->hc * 4));
@@ -86,6 +148,10 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->b->activate();
             c->b->reset();
             c->seq.clear();
+            c->idx3.clear();
+            c->indexed = 0;
+            c->b->activate();
+            if (c->mtp) c->b->mtp_reset();
             k = 0;
         }
         c->pos = (int)k;
@@ -100,6 +166,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->a->forward(tk, tn, n0, nullptr, false);
             c->b->activate();
             c->b->forward_res(c->a->stage_res(), tn, n0, nullptr, false);
+            if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk, tn, n0);
         } else {
             struct Item { int slot, pos, count; };
             std::mutex mu;
@@ -144,6 +211,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 }
                 c->b->activate();
                 c->b->forward_res(c->pbuf[it.slot], it.count, it.pos, nullptr, false);
+                if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk + (it.pos - n0), it.count, it.pos);
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     freeq.push_back(it.slot);
@@ -169,22 +237,89 @@ int solo_split_step(void* h, int* out, int cap) {
     try {
         if (c->stopped || cap < 1) return 0;
         if (c->budget == 0) { c->stopped = true; return 0; }
+        std::vector<int> d;
+        bool from_lookup = false;
+        static const bool lookup_on = !(getenv("SOLO_SPLIT_LOOKUP") && atoi(getenv("SOLO_SPLIT_LOOKUP")) == 0);
+        if (c->draft) {
+            const int avail = lookup_on ? c->lookup_draft(c->last, std::min(c->lookup_max, cap - 1), d) : 0;
+            if (avail > 0) {
+                d.resize(c->best_len(avail, c->acc_s / std::max(c->acc_t, 1e-9)));
+                from_lookup = !d.empty();
+            }
+            if (d.empty() && c->mtp) {
+                const int kmax = std::min(c->mtp_max,
+                                          std::max(1, c->best_len(c->mtp_max, c->macc_s / std::max(c->macc_t, 1e-9))));
+                SampleParams greedy;
+                int prev = c->last;
+                c->b->activate();
+                for (int k = 0; k < kmax; ++k) {
+                    c->b->mtp_draft(prev, c->pos + k, k);
+                    int t;
+                    float p;
+                    c->b->sample(1, greedy, 0, &t, &p);
+                    if (k > 0 && p < c->mtp_gate) break;
+                    d.push_back(t);
+                    prev = t;
+                    if (p < c->mtp_gate) break;
+                }
+            }
+        }
+        const int K = (int)d.size();
+        const int pos0 = c->pos;
+        const double tv0 = now_s();
+        int in[17];
+        in[0] = c->last;
+        for (int k = 0; k < K; ++k) in[1 + k] = d[k];
+        // last + the drafts go through both stages in one batch; deferred: the recurrent state moves on
+        // only by commit(n) below, the K/V rows written past the accepted prefix are overwritten next step
         c->a->activate();
-        c->a->forward(&c->last, 1, c->pos, nullptr, false);
+        c->a->forward(in, 1 + K, c->pos, nullptr, false, K > 0);
         c->b->activate();
-        c->b->forward_res(c->a->stage_res(), 1, c->pos, nullptr, false);
-        c->seq.push_back(c->last);
-        ++c->pos;
-        int tok = -1;
-        c->b->sample(1, c->sp, c->seed + c->pos, &tok, nullptr);
+        c->b->forward_res(c->a->stage_res(), 1 + K, c->pos, nullptr, K > 0, K > 0);
+        int s[17];
+        c->b->sample(1 + K, c->sp, c->seed + c->pos, s, nullptr);
+        int i = 0;
+        while (i < K && s[i] == d[i]) ++i;
+        for (int k = 0; k < i; ++k)
+            if (std::find(c->stop.begin(), c->stop.end(), d[k]) != c->stop.end()) { i = k; break; }
+        if (c->budget > 0) {
+            i = std::min(i, std::max(0, (int)c->budget - 1));
+            c->budget -= i + 1;
+        }
+        const int n = i + 1;  // tokens consumed: last_ and the accepted drafts
+        if (K > 0) {
+            c->a->activate();
+            c->a->commit(n);
+            c->b->activate();
+            c->b->commit(n);
+        }
+        if (c->mtp) {
+            c->b->activate();
+            c->b->mtp_catchup(in, n, pos0);
+        }
+        for (int k = 0; k < n; ++k) c->seq.push_back(in[k]);
+        c->pos += n;
+        int m = 0;
+        for (int k = 0; k < i; ++k) out[m++] = d[k];
+        out[m++] = s[i];
+        c->last = s[i];
+        c->n_steps++;
+        c->n_drafted += K;
+        c->n_accepted += i;
+        c->n_emitted += m;
+        const double tv = (now_s() - tv0) * 1e3;
+        if (K > 0) {
+            double& s_ = from_lookup ? c->acc_s : c->macc_s;
+            double& t_ = from_lookup ? c->acc_t : c->macc_t;
+            s_ = s_ * 0.97 + i;
+            t_ = t_ * 0.97 + i + (i < K ? 1 : 0);
+            static const bool online = getenv("SOLO_COST_ONLINE") && atoi(getenv("SOLO_COST_ONLINE"));  // as gen.cpp
+            if (online) c->cost[1 + K] = 0.9 * c->cost[1 + K] + 0.1 * tv;
+        }
         // Hand the end-of-generation token back so the server can classify it (finish "stop" or
         // "mark"); swallowing it makes every natural end of turn look like a length cut.
-        for (int s : c->stop)
-            if (tok == s) { c->stopped = true; out[0] = tok; return 1; }
-        if (c->budget > 0) --c->budget;
-        c->last = tok;
-        out[0] = tok;
-        return 1;
+        if (std::find(c->stop.begin(), c->stop.end(), s[i]) != c->stop.end()) c->stopped = true;
+        return m;
     } catch (const std::exception& e) {
         fprintf(stderr, "solo_split_step: %s\n", e.what());
         return -2;
@@ -198,6 +333,7 @@ int solo_split_force(void* h, int tok) {
         c->a->forward(&tok, 1, c->pos, nullptr, false);
         c->b->activate();
         c->b->forward_res(c->a->stage_res(), 1, c->pos, nullptr, false);
+        if (c->mtp) c->b->mtp_catchup(&tok, 1, c->pos);
         c->seq.push_back(tok);
         ++c->pos;
         c->b->activate();
@@ -209,16 +345,30 @@ int solo_split_force(void* h, int tok) {
     }
 }
 
+void solo_split_draft(void* h, int on) { ((SplitCtx*)h)->draft = on != 0; }
+
+// [steps, drafted, accepted, emitted] since open, same layout as solo_stats
+void solo_split_draft_stats(void* h, long* s) {
+    auto* c = (SplitCtx*)h;
+    s[0] = c->n_steps;
+    s[1] = c->n_drafted;
+    s[2] = c->n_accepted;
+    s[3] = c->n_emitted;
+}
+
 void solo_split_reset(void* h) {
     auto* c = (SplitCtx*)h;
     c->a->activate();
     c->a->reset();
     c->b->activate();
     c->b->reset();
+    if (c->mtp) c->b->mtp_reset();
     c->pos = 0;
     c->stopped = false;
     c->last = -1;
     c->seq.clear();
+    c->idx3.clear();
+    c->indexed = 0;
 }
 
 int solo_split_pos(void* h) { return ((SplitCtx*)h)->pos; }
