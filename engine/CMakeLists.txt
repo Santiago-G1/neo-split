@@ -59,6 +59,8 @@ set_target_properties(solo PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_SEPARABL
 
 add_executable(solo_cli tools/solo_cli.cpp)
 target_link_libraries(solo_cli PRIVATE solo)
+add_executable(solo_split tools/solo_split.cpp)
+target_link_libraries(solo_split PRIVATE solo)
 
 # reference tests against ggml
 if(LLAMA_DIR AND EXISTS "${LLAMA_DIR}/build/bin/libggml-base.so")
@@ -82,7 +84,7 @@ target_link_libraries(bench_xe PRIVATE solo)
 add_executable(bench_moe tests/bench_moe.cu)
 target_link_libraries(bench_moe PRIVATE solo)
 
-add_library(solo_api SHARED src/api.cpp)
+add_library(solo_api SHARED src/api.cpp src/split_api.cpp)
 target_link_libraries(solo_api PRIVATE solo)
 add_executable(bench_ls tests/bench_ls.cu)
 target_link_libraries(bench_ls PRIVATE solo)

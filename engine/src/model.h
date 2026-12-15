@@ -61,6 +61,10 @@ struct ModelOptions {
     int kv_stream = -1;       // K/V streaming from system RAM (kvs.h): 1 on, 0 off, -1 when the K/V cache does not fit in VRAM
     int kv_window = 0;        // streaming: tokens of K/V per layer kept in VRAM with the context full; 0 = all that fit
     int device = 0;
+    // Layer split: trunk layers [layer_begin, layer_end) on this card. -1: through n_layer. The first stage embeds and the
+    // last one runs the output head; in between the caller hands the residual over through pinned host memory.
+    int layer_begin = 0;
+    int layer_end = -1;
     // Several cards in one process share one store (pages.h), so that a parked conversation can move between them. Empty:
     // this model makes its own, which is what one card does. The sizes must match the model (checked on attach).
     std::shared_ptr<SlabStore> store;
@@ -75,6 +79,12 @@ public:
     // T tokens if all_logits (host buffer, T*n_vocab floats).
     // deferred: draft verification, the recurrent state is not advanced until commit(n) (n <= T <= 8)
     void forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred = false);
+    // A later stage of a layer split: takes the residual rows (T * hc * n_embd floats, host) instead of tokens.
+    void forward_res(const float* res_host, int T, int pos0, float* logits_host, bool all_logits);
+    // The residual of the last forward call, on pinned host memory (T * hc * n_embd floats); the first stage's output.
+    const float* stage_res() const;
+    // copy the last head output (opt.logit_rows rows, the last call's logits) to host
+    void last_logits(float* out);
     // SOLO_NGRAM=ssd: ask the disk for the n-gram rows of tokens [pos, pos + T) of a sequence (returns at once)
     void prefetch_rows(const int* seq, int pos, int T);
     void ngram_rows(const int* seq, int p, size_t* rows) const;  // the table rows of token p: hp.ple_heads of them
@@ -132,6 +142,8 @@ public:
     };
     static StoreSizes store_sizes(const std::string& path, bool mtp);
     std::vector<Layer> layers;  // n_layer (+1 for MTP)
+    int stage_begin = 0, stage_end = 0;  // trunk layer range on this card
+    bool stage_first = true, stage_last = true;
     DW output, head_down, head_up;
     const float* head_norm = nullptr;
     const GTensor* tok_embd = nullptr;  // BF16, host (mmap)
