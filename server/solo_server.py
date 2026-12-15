@@ -980,11 +980,20 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 300  # a client that neither sends nor reads for this long is dropped
 
     def log_request(self, code="-", size="-"):
-        if not self.path.startswith("/health"):  # asked every second while neo start waits
+        path = (self.path.split("?", 1)[0]).rstrip("/")
+        # Health probes and the model list are polled every few seconds: no access line for them.
+        if path not in ("/health", "/v1/models", "/models"):
             super().log_request(code, size)
 
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % a))
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError, socket.timeout):
+            # The client closed an idle keep-alive socket (normal, not a server error).
+            self.close_connection = True
 
     def alive(self):
         """False once the client has closed its side of the connection."""
@@ -1220,6 +1229,15 @@ class Server(ThreadingHTTPServer):
         if ":" in addr[0]:
             self.address_family = socket.AF_INET6
         super().__init__(addr, handler)
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError, socket.timeout)):
+            return  # the client closed its socket: journal noise, not a server error
+        print("solo: error serving %s: %s: %s" % (client_address, type(exc).__name__, exc),
+              file=sys.stderr, flush=True)
+        import traceback
+        traceback.print_exc(limit=8)
 
 
 def ready():
