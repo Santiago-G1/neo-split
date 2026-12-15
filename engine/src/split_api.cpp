@@ -723,6 +723,26 @@ int solo_split_step(void* h, int* out, int cap) {
             int s = -1;
             c->b->sample(1, c->sp, c->seed + c->pos, &s, nullptr);
             const double dq4 = now_s();
+            // Prefetch the PLE rows of the token just sampled: they are needed by the next step's A forward
+            // when the speculative guess missed, and this overlaps any remaining speculative A work.
+            static const bool ple_prefetch = env_int("SOLO_PLE_PREFETCH", 0) != 0;
+            if (ple_prefetch) {
+                const int ngram = c->a->hp.ple_ngram;
+                if (ngram > 0 && ngram <= 8) {
+                    int ctx[8];
+                    const int target = pos + 1;
+                    for (int j = 0; j < ngram; ++j) {
+                        const int q = target - (ngram - 1) + j;
+                        int t = -1;
+                        if (q < 0) t = -1;
+                        else if (q == target) t = s;
+                        else if (q == pos) t = last;
+                        else if (q < (int)c->seq.size()) t = c->seq[q];
+                        ctx[j] = t;
+                    }
+                    c->a->prefetch_rows(ctx, ngram - 1, 1);
+                }
+            }
             if (tw.joinable()) tw.join();
             const double dq5 = now_s();
             if (dbg)
