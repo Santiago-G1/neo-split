@@ -570,14 +570,18 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         if p.get("_progress"):
             client.progress = p["_progress"](t0)
         if p.get("_img"):
-            ENGINE.set_image(p["_img"]["pos"], p["_img"]["n"], p["_img"]["rows"])
+            ENGINE.clear_image()
+            for im in p["_img"]:
+                ENGINE.set_image(im["pos"], im["n"], im["rows"])
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         client.progress = None
         while first == -3:
             client.check()
             ENGINE.cancel(False)  # meant for an earlier request; what was read is kept
             if p.get("_img"):
-                ENGINE.set_image(p["_img"]["pos"], p["_img"]["n"], p["_img"]["rows"])
+                ENGINE.clear_image()
+                for im in p["_img"]:
+                    ENGINE.set_image(im["pos"], im["n"], im["rows"])
             first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         if first < 0:
             raise EngineError("reading the prompt failed (see the server log)")
@@ -727,7 +731,8 @@ def image_bytes(part):
 
 def vision_rows(engine, data):
     """Encode one image: (rows buffer, n_tok). The preprocess matches llama.cpp's mtmd."""
-    key = hashlib.sha256(data).hexdigest() + ":" + os.environ.get("SOLO_IMAGE_MAX_TOKENS", "1024")
+    budget = os.environ.get("SOLO_IMAGE_MAX_TOKENS", "1024")
+    key = hashlib.sha256(data).hexdigest() + ":" + budget
     hit = VISION_CACHE.pop(key, None)
     if hit is not None:
         VISION_CACHE[key] = hit  # refresh the LRU position
@@ -741,6 +746,15 @@ def vision_rows(engine, data):
         img = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
     except Exception as e:
         raise RequestError(f"image: cannot decode ({e})")
+    # pixel key: the same picture re-saved (other compression, other container) still hits
+    pkey = "px:" + hashlib.sha256(np.ascontiguousarray(img).tobytes()).hexdigest() + ":" + budget
+    hit = VISION_CACHE.pop(pkey, None)
+    if hit is not None:
+        VISION_CACHE[pkey] = hit
+        VISION_CACHE[key] = hit
+        rows, n_tok = hit
+        print("vision: cache hit (same pixels), %d tokens, encode skipped" % n_tok, file=sys.stderr, flush=True)
+        return rows, n_tok
     max_tokens = int(os.environ.get("SOLO_IMAGE_MAX_TOKENS", "1024"))
     t0 = time.time()
     planar, nx, ny = vision_pre.preprocess(img, max_pixels=max_tokens * 32 * 32)
@@ -752,26 +766,37 @@ def vision_rows(engine, data):
     print("vision: %dx%d -> %d tokens, preprocess %.0f ms, encode %.0f ms" %
           (nx, ny, n_tok, (t1 - t0) * 1e3, (time.time() - t1) * 1e3), file=sys.stderr, flush=True)
     VISION_CACHE[key] = (rows, n_tok)
+    VISION_CACHE[pkey] = (rows, n_tok)
     while len(VISION_CACHE) > VISION_CACHE_MAX:
         VISION_CACHE.pop(next(iter(VISION_CACHE)))
     return rows, n_tok
 
 
+MAX_IMAGES = 4
+
+
 def inject_images(p, ids):
-    """Expand each image marker into its n_tok decoder rows' worth of ids and remember the rows."""
+    """Expand each image marker into its n_tok rows' worth of ids (in render order) and remember the rows."""
     parts = image_parts(p.get("messages"))
     if not parts:
         return ids
     if not VISION_OK or IMG_TOK is None:
         raise RequestError("vision: no projector is loaded (or the model has no image marker)")
-    if len(parts) > 1:
-        raise RequestError("vision: one image per request in this build")
-    pos = [i for i, t in enumerate(ids) if t == IMG_TOK]
-    if len(pos) != len(parts):
-        raise RequestError(f"vision: the prompt has {len(pos)} image markers for {len(parts)} image parts")
-    rows, n_tok = vision_rows(WORKER.engine, image_bytes(parts[0]))
-    p["_img"] = {"pos": pos[0], "n": n_tok, "rows": rows}
-    return ids[:pos[0]] + [IMG_TOK] * n_tok + ids[pos[0] + 1:]
+    if len(parts) > MAX_IMAGES:
+        raise RequestError(f"vision: at most {MAX_IMAGES} images per request, got {len(parts)}")
+    marks = [i for i, t in enumerate(ids) if t == IMG_TOK]
+    if len(marks) != len(parts):
+        raise RequestError(f"vision: the prompt has {len(marks)} image markers for {len(parts)} image parts")
+    out, imgs, prev = [], [], 0
+    for part, at in zip(parts, marks):
+        rows, n_tok = vision_rows(WORKER.engine, image_bytes(part))
+        out += ids[prev:at]
+        imgs.append({"pos": len(out), "n": n_tok, "rows": rows})
+        out += [IMG_TOK] * n_tok
+        prev = at + 1
+    out += ids[prev:]
+    p["_img"] = imgs
+    return out
 
 
 def find_mmproj(model):

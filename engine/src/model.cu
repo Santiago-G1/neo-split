@@ -88,10 +88,12 @@ struct Model::Impl {
     bool copy_logits = true;
     float* h_res = nullptr;  // pinned residual of a layer-split stage (T * hc * n_embd)
     bool skip_embed = false;  // a later stage: res already holds the incoming residual
-    // vision: decoder rows that replace the token embeddings of positions [img_pos, img_pos + img_n)
+    // vision: decoder rows that replace the token embeddings, one block per image (up to 4 per request)
+    struct ImgRows { int pos, n; size_t off; };
     float* d_img = nullptr;
-    size_t img_cap = 0;
-    int img_pos = -1, img_n = 0;
+    size_t img_cap = 0, img_used = 0;
+    ImgRows imgs[4];
+    int n_imgs = 0;
     int last_V = 0, draft_V = 0;  // vocabulary of the last head call; of the MTP draft head (0: all)
     // draft set (SOLO_DRAFT_SET): the chosen output rows gathered into dset_w; dset_map[i] = token id of row i
     DW dset_w;
@@ -1255,7 +1257,7 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     const int top_blocks = hp.idx_topk / hp.kpool;
     const bool sparse = (pos0 + T) / hp.kpool > top_blocks && !g_dense_attn;
     const int nlog = all_logits ? T : 1;
-    const bool graph = stage_last && I.use_graphs && I.img_n == 0 && T <= Impl::GRAPH_T && nlog <= opt.logit_rows;
+    const bool graph = stage_last && I.use_graphs && I.n_imgs == 0 && T <= Impl::GRAPH_T && nlog <= opt.logit_rows;
     I.copy_logits = logits_host != nullptr;
     I.last_V = hp.n_vocab;
     I.last_draft = false;
@@ -1280,7 +1282,12 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
         I.mark("start");
     }
     body(T, pos0, sparse, all_logits, false, deferred);
-    if (I.img_n > 0 && pos0 + T >= I.img_pos + I.img_n) I.img_n = 0;
+    if (I.n_imgs) {  // forget the images this chunk has already consumed
+        int k = 0;
+        for (int i = 0; i < I.n_imgs; i++)
+            if (pos0 + T < I.imgs[i].pos + I.imgs[i].n) I.imgs[k++] = I.imgs[i];
+        I.n_imgs = k;
+    }
     CK(cudaStreamSynchronize(st));
     if (I.prof && T == I.prof_T) {
         for (size_t i = 1; i < I.evi; ++i) {
@@ -1299,18 +1306,25 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
 
 void Model::set_image(int pos0, int n_tok, const float* rows) {
     Impl& I = *im;
+    if (I.n_imgs >= 4 || n_tok <= 0) return;
     const size_t need = (size_t)n_tok * hp.n_embd;
-    if (need > I.img_cap) {
+    if (I.img_used + need > I.img_cap) {
+        float* grown = nullptr;
+        CK(cudaMalloc(&grown, (I.img_used + need) * 4));
+        if (I.img_used) CK(cudaMemcpy(grown, I.d_img, I.img_used * 4, cudaMemcpyDeviceToDevice));
         if (I.d_img) cudaFree(I.d_img);
-        CK(cudaMalloc(&I.d_img, need * 4));
-        I.img_cap = need;
+        I.d_img = grown;
+        I.img_cap = I.img_used + need;
     }
-    CK(cudaMemcpy(I.d_img, rows, need * 4, cudaMemcpyHostToDevice));
-    I.img_pos = pos0;
-    I.img_n = n_tok;
+    CK(cudaMemcpy(I.d_img + I.img_used, rows, need * 4, cudaMemcpyHostToDevice));
+    I.imgs[I.n_imgs++] = {pos0, n_tok, I.img_used};
+    I.img_used += need;
 }
 
-void Model::clear_image() { im->img_n = 0; }
+void Model::clear_image() {
+    im->n_imgs = 0;
+    im->img_used = 0;
+}
 
 const float* Model::stage_res() const { return im->h_res; }
 
@@ -1360,10 +1374,11 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
             CK(cudaMemcpyAsync(I.x0, I.d_rows32, (size_t)T * E * 4, cudaMemcpyDeviceToDevice, st));
         else
             bf16_rows_to_f32(I.d_rows, I.x0, T * E, st);
-        if (I.img_n > 0) {  // vision rows take the place of the token embeddings (before the first hc_pre)
-            const int a = std::max(pos0, I.img_pos), b = std::min(pos0 + T, I.img_pos + I.img_n);
+        // vision rows take the place of the token embeddings (before the first hc_pre)
+        for (int i = 0; i < I.n_imgs; i++) {
+            const int a = std::max(pos0, I.imgs[i].pos), b = std::min(pos0 + T, I.imgs[i].pos + I.imgs[i].n);
             if (b > a)
-                CK(cudaMemcpyAsync(I.x0 + (size_t)(a - pos0) * E, I.d_img + (size_t)(a - I.img_pos) * E,
+                CK(cudaMemcpyAsync(I.x0 + (size_t)(a - pos0) * E, I.d_img + I.imgs[i].off + (size_t)(a - I.imgs[i].pos) * E,
                                    (size_t)(b - a) * E * 4, cudaMemcpyDeviceToDevice, st));
         }
         hc_init(I.x0, I.res, T, E, hp.hc, st);
