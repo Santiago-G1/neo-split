@@ -77,6 +77,8 @@ void ple_apply(float* res, const float* key, const float* value, const float* nk
 void ple_commit(const float* B, const float* conv_w, float* hist, int n, int C, cudaStream_t st);
 
 // misc
+void q8_round(float* x, int K, int T, cudaStream_t st);
+void vec_mul(float* x, int n, float s, cudaStream_t st);
 void bf16_rows_to_f32(const uint16_t* src, float* dst, int n, cudaStream_t st);
 
 }  // namespace solo

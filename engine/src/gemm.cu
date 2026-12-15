@@ -1010,7 +1010,7 @@ void gemm_set_dbg(int v) { gemmn_set_dbg(v); }
 
 // SOLO_GEMM_H2 (default on): check the d q - m decomposition of every value of a matrix (load time)
 void gemm_h2_check(const DW& W, const char* name) {
-    if (!env_int("SOLO_GEMM_H2", 1) || W.K % 256) return;
+    if (!env_int("SOLO_GEMM_H2_CHECK", env_int("SOLO_GEMM_H2", 1)) || W.K % 256) return;
     bool ok = false;
     SOLO_TYPE_SWITCH(W.type, gh_ok, ok);
     if (!ok) return;

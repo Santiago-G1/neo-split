@@ -17,6 +17,7 @@ enum QType : uint32_t {
     T_IQ3_XXS = 18,
     T_IQ3_S = 21,
     T_IQ2_S = 22,
+    T_IQ4_NL = 20,
     T_IQ4_XS = 23,
     T_IQ1_M = 29,
     T_BF16 = 30,
@@ -46,7 +47,7 @@ struct QInfo {
 inline bool qtype_known(uint32_t t) {
     switch (t) {
         case T_F32: case T_F16: case T_BF16: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
-        case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M:
+        case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_IQ4_XS: case T_IQ4_NL: case T_IQ1_M:
             return true;
         default:
             return false;
@@ -68,6 +69,7 @@ inline QInfo qinfo(uint32_t t) {
         case T_IQ3_XXS: return {256, 98, "IQ3_XXS"};
         case T_IQ3_S: return {256, 110, "IQ3_S"};
         case T_IQ4_XS: return {256, 136, "IQ4_XS"};
+        case T_IQ4_NL: return {32, 18, "IQ4_NL"};
         case T_IQ1_M: return {256, 56, "IQ1_M"};
         case T_Q4L: return {256, 144, "Q4L"};
         case T_Q5L: return {256, 176, "Q5L"};

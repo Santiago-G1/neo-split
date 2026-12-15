@@ -2345,9 +2345,22 @@ __global__ void k_ple_conv(float* __restrict__ res, const float* __restrict__ A,
     for (int j = 0; j < HIST; ++j) hist[(size_t)j * C + c] = nh[j];
 }
 
+// Test: round the activations to q8_1 (int8 per 32-value block, fp16 scale), as llama.cpp's
+// mul_mat_vec_q does, then write them back in f32. Emulates the reference's activation precision.
+__global__ void k_q8_round(float* __restrict__ x, int K) {
+    const int b = blockIdx.x, t = blockIdx.y;
+    float* p = x + (size_t)t * K + (size_t)b * 32;
+    const int lane = threadIdx.x;
+    const float v = p[lane];
+    const float amax = warp_max(fabsf(v));
+    const float d = __half2float(__float2half(amax / 127.0f));
+    const float q = d > 0.f ? roundf(v / d) : 0.f;
+    p[lane] = d * fminf(fmaxf(q, -127.f), 127.f);
+}
+
 __global__ void k_bf16_f32(const uint16_t* __restrict__ s, float* __restrict__ d, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) d[i] = __uint_as_float(((uint32_t)s[i]) << 16);
+    if (i < n) d[i] = __half2float(__ushort_as_half(s[i]));
 }
 
 #include "d2k.cuh"
@@ -2737,6 +2750,19 @@ void ple_commit(const float* B, const float* conv_w, float* hist, int n, int C, 
 
 void bf16_rows_to_f32(const uint16_t* src, float* dst, int n, cudaStream_t st) {
     k_bf16_f32<<<(n + 255) / 256, 256, 0, st>>>(src, dst, n);
+}
+
+void q8_round(float* x, int K, int T, cudaStream_t st) {
+    k_q8_round<<<dim3((unsigned)(K / 32), (unsigned)T), 32, 0, st>>>(x, K);
+}
+
+__global__ void k_mul(float* __restrict__ x, int n, float s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
+}
+
+void vec_mul(float* x, int n, float s, cudaStream_t st) {
+    k_mul<<<(n + 255) / 256, 256, 0, st>>>(x, n, s);
 }
 
 }  // namespace solo
