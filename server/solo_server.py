@@ -592,6 +592,12 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                 ENGINE.clear_salt()
         else:
             ENGINE.clear_salt()
+        if os.environ.get("SOLO_TIMING_LOG", "1") != "0":
+            images = len(p.get("_img") or [])
+            print("solo: request: prompt %d tokens, max_tokens %d, stream=%s%s"
+                  % (len(prompt_ids), max_tokens, bool(p.get("stream")),
+                     ", images=%d" % images if images else ""),
+                  file=sys.stderr, flush=True)
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         client.progress = None
         while first == -3:
@@ -712,23 +718,35 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                              period=ls[3] if ls[4] > 0 else None, detections=ls[4], nudged_tokens=ls[6],
                              positions_checked=ls[7], guard_us=round(ls[8] / 1e3, 1))
     n_gen = len(ids)
-    # one line per request in the journal: prompt/decode speed and how much the lookup draft helped
+    prompt_ms, predicted_ms = (t1 - t0) * 1e3, (t2 - t1) * 1e3
+    draft_n, draft_accepted = s1[1] - s0[1], s1[2] - s0[2]
+    timings = {
+        "prompt_n": computed, "prompt_ms": prompt_ms,
+        "prompt_per_second": computed / max(t1 - t0, 1e-9),
+        "predicted_n": n_gen, "predicted_ms": predicted_ms,
+        "predicted_per_second": max(n_gen - 1, 0) / max(t2 - t1, 1e-9),
+        "draft_n": draft_n, "draft_n_accepted": draft_accepted, "steps": s1[0] - s0[0],
+    }
+    # One llama.cpp-style block per request: prompt read, decode and how much the lookup draft helped.
     if os.environ.get("SOLO_TIMING_LOG", "1") != "0":
-        print("solo: prompt %d in %.0f ms (%.0f t/s), out %d in %.0f ms (%.1f t/s), draft %d/%d"
-              % (computed, (t1 - t0) * 1e3, computed / max(t1 - t0, 1e-9), n_gen, (t2 - t1) * 1e3,
-                 max(n_gen - 1, 0) / max(t2 - t1, 1e-9), s1[1] - s0[1], s1[2] - s0[2]),
+        print("solo: prompt eval time = %8.1f ms / %6d tokens (%7.2f ms per token, %8.1f tokens per second)"
+              % (prompt_ms, computed, prompt_ms / max(computed, 1), computed / max(prompt_ms, 1e-9) * 1e3),
               file=sys.stderr, flush=True)
+        print("solo:        eval time = %8.1f ms / %6d tokens (%7.2f ms per token, %8.1f tokens per second)"
+              % (predicted_ms, n_gen, predicted_ms / max(n_gen, 1), n_gen / max(predicted_ms, 1e-9) * 1e3),
+              file=sys.stderr, flush=True)
+        print("solo:       total time = %8.1f ms / %6d tokens"
+              % (prompt_ms + predicted_ms, computed + n_gen),
+              file=sys.stderr, flush=True)
+        if draft_n > 0:
+            print("solo: draft %d drafted, %d accepted (%.1f%%)"
+                  % (draft_n, draft_accepted, draft_accepted / draft_n * 100),
+                  file=sys.stderr, flush=True)
     return {
         "loop": loop_info,
         "reasoning": reasoning, "content": content, "finish": finish, "n_prompt": len(prompt_ids), "n_gen": n_gen,
         "ids": list(ids),
-        "timings": {
-            "prompt_n": computed, "prompt_ms": (t1 - t0) * 1e3,
-            "prompt_per_second": computed / max(t1 - t0, 1e-9),
-            "predicted_n": n_gen, "predicted_ms": (t2 - t1) * 1e3,
-            "predicted_per_second": max(n_gen - 1, 0) / max(t2 - t1, 1e-9),
-            "draft_n": s1[1] - s0[1], "draft_n_accepted": s1[2] - s0[2], "steps": s1[0] - s0[0],
-        },
+        "timings": timings,
     }
 
 
