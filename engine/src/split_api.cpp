@@ -502,9 +502,19 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         const int n0 = (int)k;
         const int* tk = toks + n0;
         const int tn = n - n0;
+        static const int sub_n = env_int("SOLO_SPLIT_SUBCHUNK", 3);
+        static const int sub_min = env_int("SOLO_SPLIT_SUBCHUNK_MIN", 384);
+        static const int sub_max = env_int("SOLO_SPLIT_SUBCHUNK_MAX", 768);
+        const bool small_pipe = sub_n > 1 && tn > 0 && tn <= batch && tn >= sub_min && tn <= sub_max;
+        int chunk = batch;
+        if (small_pipe) {
+            chunk = (tn + sub_n - 1) / sub_n;
+            if (chunk < 64) chunk = 64;
+            if (chunk > batch) chunk = batch;
+        }
         if (tn <= 0) {
             // the prompt is already in the cards; the logits of the last processed token are the answer's input
-        } else if (tn <= batch) {
+        } else if (tn <= batch && !small_pipe) {
             c->a->activate();
             kv_before_write(c, true, n0, tn);
             c->a->forward(tk, tn, n0, nullptr, false);
@@ -521,7 +531,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             bool done = false;
             std::thread ta([&] {
                 for (int p = 0; p < tn;) {
-                    const int m = std::min(batch, tn - p);
+                    const int m = std::min(chunk, tn - p);
                     int slot;
                     {
                         std::unique_lock<std::mutex> lk(mu);
