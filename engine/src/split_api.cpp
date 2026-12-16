@@ -189,8 +189,32 @@ static void kv_append(SnapKV& kv, int pos, const uint8_t* data, int n, size_t rb
     kv.bytes += add;
 }
 
+
+static size_t kv_stage_used(SplitCtx* c, bool stage_a) {
+    auto& kvs = stage_a ? c->kv_a : c->kv_b;
+    size_t t = 0;
+    for (const auto& kv : kvs) t += kv.bytes;
+    return t;
+}
+
+// The backup budget is global per stage: evict the oldest live snapshots (they stop being reusable) to fit.
+static void kv_make_room(SplitCtx* c, bool stage_a, size_t need, int keep_slot, int protect_slot = -1) {
+    auto& kvs = stage_a ? c->kv_a : c->kv_b;
+    while (kv_stage_used(c, stage_a) + need > c->kv_budget) {
+        int oldest = -1;
+        uint64_t ts = ~0ull;
+        for (int i = 0; i < c->snap_n; ++i) {
+            if (i == keep_slot || i == protect_slot) continue;
+            if (!c->kv_ok[i].load(std::memory_order_relaxed) || kvs[i].bytes == 0) continue;
+            if (c->snap_ts[i] < ts) { ts = c->snap_ts[i]; oldest = i; }
+        }
+        if (oldest < 0) break;
+        kv_mark_dead(c, stage_a, oldest);
+    }
+}
+
 // Before a stage writes K/V rows [pos0, pos0+n), copy rows that live snapshots still need into their host backups.
-static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n) {
+static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1) {
     if (!c->snap_kv || c->snap_n <= 0 || n <= 0 || pos0 < 0) return;
     Model* m = stage_a ? c->a.get() : c->b.get();
     auto& kvs = stage_a ? c->kv_a : c->kv_b;
@@ -200,23 +224,25 @@ static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n) {
     if (n == 1) {
         std::vector<int> need;
         for (int i = 0; i < c->snap_n; ++i) {
+            if (i == protect_slot) continue;
             if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
             if (c->snap_pos[i] == (size_t)-1 || c->snap_pos[i] <= a0) continue;
             if (kv_bit(kvs[i].valid, a0)) need.push_back(i);
         }
-        bool any = false;
-        for (int i : need) if (kvs[i].bytes + rb <= c->kv_budget) { any = true; break; }
-        if (!any) { for (int i : need) kv_mark_dead(c, stage_a, i); return; }
+        kv_make_room(c, stage_a, rb, -1, protect_slot);
+        if (kv_stage_used(c, stage_a) + rb > c->kv_budget) { for (int i : need) kv_mark_dead(c, stage_a, i); return; }
         std::vector<uint8_t> tmp(rb);
         m->kv_save_rows((int)a0, 1, tmp.data());
         for (int i : need) {
-            if (kvs[i].bytes + rb > c->kv_budget) { kv_mark_dead(c, stage_a, i); continue; }
+            if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
+            if (kv_stage_used(c, stage_a) + rb > c->kv_budget) { kv_mark_dead(c, stage_a, i); continue; }
             kv_append(kvs[i], (int)a0, tmp.data(), 1, rb);
             kv_set_bit(kvs[i].valid, a0, false);
         }
         return;
     }
     for (int i = 0; i < c->snap_n; ++i) {
+        if (i == protect_slot) continue;
         if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
         const size_t sp = c->snap_pos[i];
         if (sp == (size_t)-1 || sp <= a0) continue;
@@ -227,7 +253,8 @@ static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n) {
             size_t r = p + 1;
             while (r < end && kv_bit(kvs[i].valid, r)) ++r;
             const size_t len = r - p, add = len * rb;
-            if (kvs[i].bytes + add > c->kv_budget) { kv_mark_dead(c, stage_a, i); break; }
+            kv_make_room(c, stage_a, add, i, protect_slot);
+            if (kv_stage_used(c, stage_a) + add > c->kv_budget) { kv_mark_dead(c, stage_a, i); break; }
             std::vector<uint8_t> tmp(add);
             m->kv_save_rows((int)p, (int)len, tmp.data());
             kv_append(kvs[i], (int)p, tmp.data(), (int)len, rb);
@@ -247,7 +274,7 @@ static void kv_restore(SplitCtx* c, bool stage_a, int slot) {
         KVChunk& ch = kv.chunks[ci];
         const int n = (int)(ch.data.size() / rb);
         if (n <= 0) continue;
-        kv_before_write(c, stage_a, ch.pos, n);
+        kv_before_write(c, stage_a, ch.pos, n, slot);
         m->kv_load_rows(ch.pos, n, ch.data.data());
     }
     const size_t sp = c->snap_pos[slot];
