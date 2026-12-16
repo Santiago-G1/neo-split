@@ -29,7 +29,7 @@ template <int T> __host__ __device__ constexpr bool gh_type() {
 // SOLO_GH_FLUSH=32 build: fp16 partials of up to 32 terms (one per k of a per-32 scale block), activations in
 // [4, 8): |sum| < 32 * 128 * 8 = 32768. Types with per-16 scales still flush every 16 terms.
 #ifndef SOLO_GH_FLUSH
-#define SOLO_GH_FLUSH 16
+#define SOLO_GH_FLUSH 32
 #endif
 #if SOLO_GH_FLUSH == 32
 #define GH_XEXP 3
