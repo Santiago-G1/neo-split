@@ -12,6 +12,7 @@ WorkingDirectory=/root/neo/Project-Neo
 Environment=SOLO_NGRAM=ssd
 Environment=SOLO_GEMM_H2=1
 Environment=SOLO_GEMM_H2_MIN=64
+Environment=SOLO_IMAGE_MAX_TOKENS=576
 ExecStart=/root/neo/venv/bin/python server/solo_server.py /var/lib/llama/models/qwen4/sc117-abl-UD-IQ4_XS-00001-of-00002.gguf --host 0.0.0.0 --port 8080 --ctx 294912 --batch 2048 --layer-split 20 --no-mtp --no-lookup --no-key-on-network
 Restart=on-failure
 RestartSec=5
