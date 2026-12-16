@@ -183,7 +183,7 @@ template <class G, class E>
 __device__ __forceinline__ int select_top(int n, int top, G get, E emit) {
     __shared__ int hist[256];
     __shared__ unsigned sh_prefix;
-    __shared__ int sh_rem;
+    __shared__ int sh_rem, sh_cnt;
     unsigned prefix = 0, mask = 0;
     int rem = top;
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -194,17 +194,33 @@ __device__ __forceinline__ int select_top(int n, int top, G get, E emit) {
             if (get(b, &u) && (u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1);
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            int cum = 0, dgt = 0;
-            for (int d = 255; d >= 0; --d) {
-                if (cum + hist[d] >= rem) {
-                    dgt = d;
-                    break;
-                }
-                cum += hist[d];
+        if (threadIdx.x < 32) {
+            const int lane = threadIdx.x, base = 255 - 8 * lane;
+            int sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sum += hist[base - i];
+            int pref = sum;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, pref, o);
+                if (lane >= o) pref += y;
             }
-            sh_prefix = prefix | ((unsigned)dgt << shift);
-            sh_rem = rem - cum;
+            const int before = pref - sum;
+            if (before < rem && rem <= pref) {
+                int cum = before, dgt = base;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int cnt = hist[base - i];
+                    if (cum + cnt >= rem) {
+                        dgt = base - i;
+                        break;
+                    }
+                    cum += cnt;
+                }
+                sh_prefix = prefix | ((unsigned)dgt << shift);
+                sh_rem = rem - cum;
+                sh_cnt = hist[dgt];
+            }
         }
         __syncthreads();
         prefix = sh_prefix;
@@ -214,6 +230,19 @@ __device__ __forceinline__ int select_top(int n, int top, G get, E emit) {
     }
     const unsigned thr = prefix;
     int base = 0, eq_seen = 0;
+    if (rem == sh_cnt) {
+        for (int b0 = 0; b0 < n; b0 += blockDim.x) {
+            const int b = b0 + threadIdx.x;
+            unsigned u = 0;
+            const bool ok = b < n && get(b, &u);
+            const bool take = ok && u >= thr;
+            int tot;
+            const int pos = bscan((int)take, &tot);
+            if (take) emit(base + pos, b, u);
+            base += tot;
+        }
+        return base;
+    }
     for (int b0 = 0; b0 < n; b0 += blockDim.x) {
         const int b = b0 + threadIdx.x;
         unsigned u = 0;
