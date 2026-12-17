@@ -1148,6 +1148,11 @@ void Model::reset() {
     CK(cudaStreamSynchronize(im->st));
 }
 
+void Model::set_history(const int* tokens, int n) {
+    im->history.clear();
+    if (n > 0) im->history.assign(tokens, tokens + n);
+}
+
 namespace {
 
 // y[T][ldy] = W x for T columns of x [T][K]

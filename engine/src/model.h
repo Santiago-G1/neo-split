@@ -106,6 +106,8 @@ public:
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
     void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);
     void reset();  // clear the sequence state
+    // PLE n-gram rows depend on the recent tokens; restore the host history when a snapshot is loaded.
+    void set_history(const int* tokens, int n);
     // Snapshot of everything that cannot be rolled back to an earlier token: GDN and PLE state, the indexer's open block, the MTP
     // input row, and the last logits. K/V rows and index keys below the position stay in place. save_state returns at once
     // (the copy is ordered before any later work); both need state_bytes() of pinned memory
