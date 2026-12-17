@@ -344,7 +344,9 @@ class SplitEngine:
         self.out = (ctypes.c_int * 64)()
         self.can_share = False
         self.can_handover = False
-        self.can_cancel = False
+        self.can_cancel = hasattr(L, "solo_split_cancel")
+        if self.can_cancel:
+            L.solo_split_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.can_progress = False
         self.n_embd_vis = 0
 
@@ -407,7 +409,8 @@ class SplitEngine:
         pass
 
     def cancel(self, on):
-        pass
+        if self.can_cancel:
+            self.L.solo_split_cancel(self.h, 1 if on else 0)
 
     def progress(self):
         return None
@@ -1361,9 +1364,8 @@ def main(gpus=None):
     IMG_TOK = kv.get("qwen4exp.ple.image_token_id", kv.get("clip.vision.image_token_id"))
     if ARGS.layer_split:
         eng = SplitEngine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, ARGS.layer_split)
-        workers = [pool.Worker(0, 0, eng)]
-        POOL = pool.Pool(workers, None)
-        WORKER = workers[0]
+        # Open the projector before publishing the worker: /health keeps answering 503 until VISION_OK is
+        # known, so an image request cannot race the warm-up and fail with "no projector is loaded".
         mmproj = os.environ.get("SOLO_MMPROJ") or find_mmproj(ARGS.model)
         if mmproj and IMG_TOK is not None:
             try:
@@ -1372,6 +1374,9 @@ def main(gpus=None):
                 print(f"solo: vision tower {os.path.basename(mmproj)} ({n} row dims)", flush=True)
             except Exception as e:
                 print(f"solo: vision disabled: {e}", flush=True)
+        workers = [pool.Worker(0, 0, eng)]
+        POOL = pool.Pool(workers, None)
+        WORKER = workers[0]
     else:
         cards = list(gpus) if gpus else [conf_gpu()]
         store = make_store(cards, ARGS)  # one store for every card, so a conversation can move between them
