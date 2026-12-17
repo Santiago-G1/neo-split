@@ -28,6 +28,7 @@ struct Model::Impl {
     uint8_t* arena = nullptr;
     size_t arena_size = 0, arena_used = 0;
     std::vector<void*> allocs;
+    std::vector<void*> extra;  // persistent auxiliary weights not subject to the load-time zeroing of blocks
 
     // state
     float* conv_state = nullptr;  // [n_recr][3][8192]
@@ -167,6 +168,30 @@ struct Model::Impl {
 
 #define MARK(n) do { if (im->prof) im->mark(n); } while (0)
 namespace {
+
+// two consecutive 256-value Q6_K rows -> one hc_tail pair block (HC_Q6H_PAIR_BYTES): per-lane 8 q bytes, scale, d.
+// Same per-lane values as q6k_load, so hc_tail arithmetic is bit-identical.
+static void q6k_to_q6h(const uint8_t* src, int M, uint8_t* dst) {
+    for (int p = 0; p < M / 2; ++p) {
+        uint8_t* b = dst + (size_t)p * HC_Q6H_PAIR_BYTES;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int ip = lane / 16, qq = (lane % 16) / 4, l = (lane % 4) * 8;
+            for (int ri = 0; ri < 2; ++ri) {
+                const uint8_t* r = src + (size_t)(2 * p + ri) * 210;
+                const uint8_t* ql = r + 64 * ip + (qq & 1) * 32 + l;
+                const uint8_t* qh = r + 128 + 32 * ip + l;
+                for (int e = 0; e < 8; ++e) {
+                    const uint8_t low = qq < 2 ? (uint8_t)(ql[e] & 0xF) : (uint8_t)((ql[e] >> 4) & 0xF);
+                    const uint8_t hi = (uint8_t)((qh[e] >> (2 * qq)) & 3);
+                    b[16 * lane + ri * 8 + e] = (uint8_t)(low | (hi << 4));
+                }
+                b[512 + 2 * lane + ri] = r[192 + 8 * ip + 2 * qq + l / 16];
+            }
+        }
+        memcpy(b + 576, src + (size_t)(2 * p) * 210 + 208, 2);
+        memcpy(b + 578, src + (size_t)(2 * p + 1) * 210 + 208, 2);
+    }
+}
 
 DW to_dw(const GTensor& t, const uint8_t* dev) {
     DW w;
@@ -500,6 +525,22 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         L.hc_attn_up = W(p("hc_attn_up.weight"));
         L.hc_ffn_di = W(p("hc_ffn_down_inject.weight"));
         L.hc_ffn_up = W(p("hc_ffn_up.weight"));
+        if (env_int("SOLO_HC_Q6H", 1)) {
+            auto q6h = [&](const char* s) -> const uint8_t* {
+                const GTensor& t = G.need(p(s));
+                if (t.type != T_Q6_K || t.ne[0] != 256 || t.ne[1] != 8192) return nullptr;
+                const int M = (int)t.ne[1];
+                const size_t nb = (size_t)(M / 2) * HC_Q6H_PAIR_BYTES;
+                uint8_t* d = (uint8_t*)gpu_alloc(nb, "hc up q6h");
+                im->extra.push_back(d);
+                std::vector<uint8_t> h(nb);
+                q6k_to_q6h(t.data, M, h.data());
+                CK(cudaMemcpy(d, h.data(), nb, cudaMemcpyHostToDevice));
+                return d;
+            };
+            L.hc_attn_up_q6h = q6h("hc_attn_up.weight");
+            L.hc_ffn_up_q6h = q6h("hc_ffn_up.weight");
+        }
         if (L.recr) {
             L.qkvz = W(p("attn_qkv_gate.weight"));
             L.ba = W(p("ssm_beta_alpha.weight"));
@@ -962,6 +1003,7 @@ Model::~Model() {
     CK(cudaSetDevice(opt.device));
     gpu_seal(false);
     for (void* p : im->allocs) gpu_free(p);
+    for (void* p : im->extra) gpu_free(p);
     gpu_free(im->arena);
     if (current_scratch() == &scratch) set_current_scratch(nullptr);
     auto drop = [](auto*& p) {
@@ -1454,9 +1496,9 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     static const int dump_streams_max = env_int("SOLO_DUMP_STREAMS_MAX", 2);
     const bool tail = g_hc_tail && post_norm && T <= 8 && g_fused_hc;
     const float* pend = nullptr;  // block output whose hc_post is still to be applied by the next hc_pre
-    auto hc_pre = [&](const float* nw, const DW& di, const DW& upw) {
+    auto hc_pre = [&](const float* nw, const DW& di, const DW& upw, const uint8_t* up6h) {
         if (tail && hc_tail(di, upw, I.res, pend, I.inject, nw, I.xn, I.mixed, I.inject, pend ? 2 : (normed ? 0 : 1), T,
-                            E, hp.eps, st)) {
+                            E, hp.eps, st, up6h)) {
             pend = nullptr;
             normed = false;
             return;
@@ -1539,7 +1581,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
                 CK(cudaMemcpyAsync(I.pend_ple, I.ple_scr + (size_t)T * HC, (size_t)T * HC * 4, cudaMemcpyDeviceToDevice, st));
         }
 
-        hc_pre(L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up);
+        hc_pre(L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, L.hc_attn_up_q6h);
         MARK("hc_pre_attn");
         if (L.recr) {
             const int ri = I.recr_index[il];
@@ -1590,7 +1632,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
             if (fd) { fwrite(h.data(), 4, h.size(), fd); fclose(fd); }
         }
 
-        hc_pre(L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up);
+        hc_pre(L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, L.hc_ffn_up_q6h);
         MARK("hc_pre_ffn");
         ffn_layer(L, T);
         MARK("ffn");

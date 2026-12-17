@@ -110,7 +110,8 @@ uint32_t d2l_repack(uint32_t type, uint8_t* d, int64_t K, int64_t nrows, cudaStr
 // round 7: hc_post_norm (mode 2) / hc_norm (mode 1) / nothing (mode 0) + down_inject matvec + hc_up_mix in one
 // persistent launch (hctail.cuh); Q8L di (K = 4 n_embd, M = 256 or 260) and up (K = 256), T <= 8. False if not usable.
 bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw,
-             float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st);
+             float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st,
+             const uint8_t* up_q6h = nullptr);
 void hc_tail_init();      // its scratch (allocated once)
 size_t hc_tail_vram();    // bytes hc_tail_init takes
 void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, const float* xn, float* mixed, float* inject,

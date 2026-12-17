@@ -119,6 +119,20 @@ __device__ __forceinline__ float q6k_dot(const Q6Kw& w, const float (&x)[8]) {
     return w.d * sq[0];
 }
 
+// Q6H: two consecutive rows (2p, 2p+1) of a 256-value Q6_K matrix in one HC_Q6H_PAIR_BYTES block.
+// bytes [0,512): lane l, 16 bytes = row0 8 quant bytes then row1 8; [512,576): lane scales (row0,row1);
+// [576,580): the two row d halves. Per-lane quants/scales/d are the same as q6k_load -> bit-identical.
+constexpr int Q6H_PAIR = HC_Q6H_PAIR_BYTES;
+constexpr int T_Q6H = 200;
+__device__ __forceinline__ void q6h_load(const uint8_t* base, int lane, Q6Kw& a, Q6Kw& b) {
+    const uint4 v = *(const uint4*)(base + 16 * lane);
+    const uint16_t sc = *(const uint16_t*)(base + 512 + 2 * lane);
+    const float d0 = __half2float(__ushort_as_half(*(const uint16_t*)(base + 576))) * (float)(int)(int8_t)(sc & 0xff);
+    const float d1 = __half2float(__ushort_as_half(*(const uint16_t*)(base + 578))) * (float)(int)(int8_t)(sc >> 8);
+    a.w0 = v.x; a.w1 = v.y; a.d = d0;
+    b.w0 = v.z; b.w1 = v.w; b.d = d1;
+}
+
 // mode 0: xn already holds the norm; 1: xn = norm(res); 2: post then norm. nr = 260 (inject rows) or 256.
 // UW is the up-projection type: T_Q8L (the original path) or T_Q6_K (the quantized model's hc up weights).
 template <int NT, int UW>
@@ -168,6 +182,10 @@ __global__ void __launch_bounds__(NTHR, 1)
 #pragma unroll
                 for (int k = 0; k < 2; ++k)
                     q8l_load256(Wup + (size_t)((hf + 2 * k) * E + min(i0 + cc, E - 1)) * rbup, lane, wc8[cc][k]);
+        } else if constexpr (UW == T_Q6H) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                q6h_load(Wup + (size_t)((size_t)s * (E / 2) + min(i0 / 2, E / 2 - 1)) * Q6H_PAIR, lane, wc6[s][0], wc6[s][1]);
         } else {
 #pragma unroll
             for (int s = 0; s < 4; ++s)
@@ -180,7 +198,7 @@ __global__ void __launch_bounds__(NTHR, 1)
 #define HCT_CMODE 0
 #endif
     // when the up weights are requested: T = 1 at the start; T > 1 (registers) after barrier 1 (CMODE 1) or phase B (0)
-    constexpr bool CEARLY = NT == 1;
+    constexpr bool CEARLY = false;
     if (CEARLY) loadC();
 
     // ---- A

@@ -34,6 +34,7 @@ struct Layer {
     // hyper-connections
     const float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;  // [4*2048]
     DW hc_attn_di, hc_attn_up, hc_ffn_di, hc_ffn_up;             // down|inject [8192 -> 260], up [256 -> 8192]
+    const uint8_t *hc_attn_up_q6h = nullptr, *hc_ffn_up_q6h = nullptr;  // up in the hc_tail pair layout (Q6_K)
     // gated delta net
     DW qkvz, ba, ssm_out;
     const float *conv_w = nullptr, *dt = nullptr, *ssm_a = nullptr, *ssm_norm = nullptr;

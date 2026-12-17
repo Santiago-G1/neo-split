@@ -2893,7 +2893,8 @@ void hc_tail_init() {
     CK(cudaDeviceGetAttribute(&g_hct_nsm, cudaDevAttrMultiProcessorCount, dev));
 }
 bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw,
-             float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st) {
+             float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st,
+             const uint8_t* up_q6h) {
     if (T < 1 || T > 8 || n_embd != hct::E || di.type != T_Q8L ||
         (up.type != T_Q8L && up.type != T_Q6_K) || di.K != hct::KDI ||
         (di.M != 256 && di.M != 260) || up.K != 256 || up.M != 4 * n_embd)
@@ -2903,6 +2904,9 @@ bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const flo
     if (up.type == T_Q8L)
         hc_tail_launch<T_Q8L>(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed,
                               inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
+    else if (up_q6h)
+        hc_tail_launch<hct::T_Q6H>(di.d, di.row_bytes, up_q6h, HC_Q6H_PAIR_BYTES, res, out, inject_in, nw, xn,
+                                   S.hct_part, mixed, inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
     else
         hc_tail_launch<T_Q6_K>(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed,
                                inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);

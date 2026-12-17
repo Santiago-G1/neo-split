@@ -38,6 +38,10 @@ enum QType : uint32_t {
     T_3XXL = 128,
 };
 
+// two consecutive 256-value Q6_K rows packed for hc_tail (hctail.cuh): 16 B per lane (row0 8 q bytes, row1 8),
+// 64 B of per-lane scales, 4 B of the two d halves; padded to 16 bytes.
+constexpr int HC_Q6H_PAIR_BYTES = 592;
+
 struct QInfo {
     int block;     // values per block
     int bytes;     // bytes per block
