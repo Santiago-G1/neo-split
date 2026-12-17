@@ -995,7 +995,8 @@ void gemm_init(int max_T, void* kpart) {
         s.xh = (__half*)gpu_alloc(s.xh_cap * sizeof(__half), "fp16 activations");
         s.xsinv = (float*)gpu_alloc(s.xh_cap / 256 * sizeof(float), "fp16 activations");
         s.xs16 = (float*)gpu_alloc(s.xh_cap / 16 * sizeof(float), "fp16 activations");
-        fprintf(stderr, "solo: half2 prompt GEMM on (SOLO_GEMM_H2=0 for fp32): fp16 weights q and activations, 16-term partials\n");
+        fprintf(stderr, "solo: half2 prompt GEMM on (SOLO_GEMM_H2=0 for fp32): fp16 weights q and activations, %d-term partials (per-16 types stay at 16)\n",
+                SOLO_GH_FLUSH);
     }
     if (!s.dense_tiles) {
         s.dense_cap = 1024;
