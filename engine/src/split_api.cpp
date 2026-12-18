@@ -45,7 +45,7 @@ static inline void hash_event(Hash128& h, uint64_t tag, uint64_t v) {
 
 struct SplitImg { size_t pos, n; };
 
-struct KVChunk { int pos; std::vector<uint8_t> data; };
+struct KVChunk { int pos; std::shared_ptr<std::vector<uint8_t>> buf; size_t off = 0, len = 0; };
 struct SnapKV {
     std::vector<uint8_t> valid;  // one bit per context position: row still valid in the device K/V cache
     std::vector<KVChunk> chunks; // host copies of rows overwritten since the snapshot was saved
@@ -194,8 +194,16 @@ static void kv_mark_dead(SplitCtx* c, bool stage_a, int slot) {
 static void kv_append(SnapKV& kv, int pos, const uint8_t* data, int n, size_t rb) {
     const size_t add = (size_t)n * rb;
     if (!add) return;
-    kv.chunks.push_back({pos, std::vector<uint8_t>(data, data + add)});
+    auto buf = std::make_shared<std::vector<uint8_t>>(data, data + add);
+    kv.chunks.push_back({pos, buf, 0, add});
     kv.bytes += add;
+}
+
+static void kv_append_shared(SnapKV& kv, int pos, const std::shared_ptr<std::vector<uint8_t>>& buf,
+                             size_t off, int n, size_t rb) {
+    if (n <= 0) return;
+    kv.chunks.push_back({pos, buf, off, (size_t)n * rb});
+    kv.bytes += (size_t)n * rb;
 }
 
 
@@ -289,8 +297,8 @@ static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int
             size_t r = p + 1;
             while (r < span && kv_bit(uni, r)) ++r;
             const size_t len = r - p, add = len * rb;
-            std::vector<uint8_t> tmp(add);
-            m->kv_save_rows((int)(a0 + p), (int)len, tmp.data());
+            auto buf = std::make_shared<std::vector<uint8_t>>(add);
+            m->kv_save_rows((int)(a0 + p), (int)len, buf->data());
             for (const auto& ac : acts) {
                 auto& kv = kvs[ac.i];
                 size_t q = p;
@@ -299,7 +307,7 @@ static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int
                     size_t q2 = q + 1;
                     while (q2 < r && kv_bit(kv.valid, a0 + q2)) ++q2;
                     const size_t sublen = q2 - q;
-                    kv_append(kv, (int)(a0 + q), tmp.data() + (q - p) * rb, (int)sublen, rb);
+                    kv_append_shared(kv, (int)(a0 + q), buf, (q - p) * rb, (int)sublen, rb);
                     for (size_t z = q; z < q2; ++z) kv_set_bit(kv.valid, a0 + z, false);
                     q = q2;
                 }
@@ -340,10 +348,11 @@ static void kv_restore_impl(SplitCtx* c, bool stage_a, int slot) {
     if (!rb) return;
     for (size_t ci = 0; ci < kv.chunks.size(); ++ci) {
         KVChunk& ch = kv.chunks[ci];
-        const int n = (int)(ch.data.size() / rb);
+        if (!ch.buf || ch.off > ch.buf->size() || ch.len > ch.buf->size() - ch.off) continue;
+        const int n = (int)(ch.len / rb);
         if (n <= 0) continue;
         kv_before_write(c, stage_a, ch.pos, n, slot);
-        m->kv_load_rows(ch.pos, n, ch.data.data());
+        m->kv_load_rows(ch.pos, n, ch.buf->data() + ch.off);
     }
     const size_t sp = c->snap_pos[slot];
     if (kv.valid.size() < (c->kv_bits + 7) / 8) kv.valid.assign((c->kv_bits + 7) / 8, 0);
