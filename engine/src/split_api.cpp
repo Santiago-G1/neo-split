@@ -193,14 +193,7 @@ static void kv_mark_dead(SplitCtx* c, bool stage_a, int slot) {
 
 static void kv_append(SnapKV& kv, int pos, const uint8_t* data, int n, size_t rb) {
     const size_t add = (size_t)n * rb;
-    if (!kv.chunks.empty()) {
-        KVChunk& last = kv.chunks.back();
-        if ((size_t)last.pos + last.data.size() / rb == (size_t)pos) {
-            last.data.insert(last.data.end(), data, data + add);
-            kv.bytes += add;
-            return;
-        }
-    }
+    if (!add) return;
     kv.chunks.push_back({pos, std::vector<uint8_t>(data, data + add)});
     kv.bytes += add;
 }
