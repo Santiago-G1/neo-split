@@ -9,6 +9,7 @@
 #include <atomic>
 #include <unordered_map>
 #include <condition_variable>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -117,6 +118,9 @@ struct SplitCtx {
     size_t kv_bits = 0, kv_token_a = 0, kv_token_b = 0, kv_budget = 0;
     std::vector<SnapKV> kv_a, kv_b;
     std::unique_ptr<std::atomic<uint8_t>[]> kv_ok;
+    bool snap_time = false;
+    double snap_before_s = 0, snap_restore_s = 0, snap_save_s = 0;
+    unsigned long long snap_before_calls = 0, snap_restore_calls = 0, snap_save_calls = 0, snap_rows = 0;
     long long spec_try = 0, spec_hit = 0;
     // MTP drafting: the last stage carries the MTP block (SOLO_SPLIT_MTP=1); the draft chain uses its
     // logits exactly like the single-card Generator does.
@@ -230,7 +234,8 @@ static void kv_make_room(SplitCtx* c, bool stage_a, size_t need, int keep_slot, 
 }
 
 // Before a stage writes K/V rows [pos0, pos0+n), copy rows that live snapshots still need into their host backups.
-static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1) {
+static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1);
+static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1) {
     if (!c->snap_kv || c->snap_n <= 0 || n <= 0 || pos0 < 0) return;
     if (c->snap_max <= (size_t)pos0) return;  // no live snapshot needs rows from pos0 on
     Model* m = stage_a ? c->a.get() : c->b.get();
@@ -258,6 +263,59 @@ static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int prot
         }
         return;
     }
+    // Fast path: copy every overwritten row once, then distribute it to all live snapshots that need it.
+    // The legacy per-snapshot loop below is kept as a fallback when the write would require evictions.
+    size_t need = 0, max_end = a0;
+    for (int i = 0; i < c->snap_n; ++i) {
+        if (i == protect_slot || !c->kv_ok[i].load(std::memory_order_relaxed)) continue;
+        const size_t sp = c->snap_pos[i];
+        if (sp == (size_t)-1 || sp <= a0) continue;
+        const size_t end = std::min(b0, sp);
+        for (size_t p = a0; p < end; ++p)
+            if (kv_bit(kvs[i].valid, p)) need += rb;
+        if (end > max_end) max_end = end;
+    }
+    if (need == 0) return;
+    if (kv_stage_used(c, stage_a) + need <= c->kv_budget) {
+        struct Act { int i; size_t end; };
+        std::vector<Act> acts;
+        const size_t span = max_end - a0;
+        std::vector<uint8_t> uni((span + 7) / 8, 0);
+        for (int i = 0; i < c->snap_n; ++i) {
+            if (i == protect_slot || !c->kv_ok[i].load(std::memory_order_relaxed)) continue;
+            const size_t sp = c->snap_pos[i];
+            if (sp == (size_t)-1 || sp <= a0) continue;
+            const size_t end = std::min(b0, sp);
+            acts.push_back({i, end});
+            for (size_t p = a0; p < end; ++p)
+                if (kv_bit(kvs[i].valid, p)) kv_set_bit(uni, p - a0, true);
+        }
+        size_t p = 0;
+        while (p < span) {
+            if (!kv_bit(uni, p)) { ++p; continue; }
+            size_t r = p + 1;
+            while (r < span && kv_bit(uni, r)) ++r;
+            const size_t len = r - p, add = len * rb;
+            std::vector<uint8_t> tmp(add);
+            m->kv_save_rows((int)(a0 + p), (int)len, tmp.data());
+            for (const auto& ac : acts) {
+                auto& kv = kvs[ac.i];
+                size_t q = p;
+                while (q < r) {
+                    if (!kv_bit(kv.valid, a0 + q)) { ++q; continue; }
+                    size_t q2 = q + 1;
+                    while (q2 < r && kv_bit(kv.valid, a0 + q2)) ++q2;
+                    const size_t sublen = q2 - q;
+                    kv_append(kv, (int)(a0 + q), tmp.data() + (q - p) * rb, (int)sublen, rb);
+                    for (size_t z = q; z < q2; ++z) kv_set_bit(kv.valid, a0 + z, false);
+                    q = q2;
+                }
+            }
+            p = r;
+        }
+        return;
+    }
+
     for (int i = 0; i < c->snap_n; ++i) {
         if (i == protect_slot) continue;
         if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
@@ -281,7 +339,7 @@ static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int prot
     }
 }
 
-static void kv_restore(SplitCtx* c, bool stage_a, int slot) {
+static void kv_restore_impl(SplitCtx* c, bool stage_a, int slot) {
     if (!c->snap_kv) return;
     Model* m = stage_a ? c->a.get() : c->b.get();
     auto& kv = (stage_a ? c->kv_a : c->kv_b)[slot];
@@ -301,7 +359,7 @@ static void kv_restore(SplitCtx* c, bool stage_a, int slot) {
     kv.bytes = 0;
 }
 
-static void kv_save_snapshot(SplitCtx* c, int slot, size_t n) {
+static void kv_save_snapshot_impl(SplitCtx* c, int slot, size_t n) {
     if (!c->snap_kv) return;
     if ((size_t)n > c->snap_max) c->snap_max = (size_t)n;
     const size_t bytes = (c->kv_bits + 7) / 8;
@@ -313,6 +371,29 @@ static void kv_save_snapshot(SplitCtx* c, int slot, size_t n) {
         for (size_t p = 0; p < n; ++p) kv_set_bit(kv.valid, p, true);
     }
     c->kv_ok[slot].store(1, std::memory_order_relaxed);
+}
+
+static inline double snap_now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot) {
+    const double t0 = c->snap_time ? snap_now_s() : 0.0;
+    kv_before_write_impl(c, stage_a, pos0, n, protect_slot);
+    if (c->snap_time) {
+        c->snap_before_s += snap_now_s() - t0;
+        ++c->snap_before_calls;
+        if (n > 0) c->snap_rows += (unsigned long long)n;
+    }
+}
+static void kv_restore(SplitCtx* c, bool stage_a, int slot) {
+    const double t0 = c->snap_time ? snap_now_s() : 0.0;
+    kv_restore_impl(c, stage_a, slot);
+    if (c->snap_time) { c->snap_restore_s += snap_now_s() - t0; ++c->snap_restore_calls; }
+}
+static void kv_save_snapshot(SplitCtx* c, int slot, size_t n) {
+    const double t0 = c->snap_time ? snap_now_s() : 0.0;
+    kv_save_snapshot_impl(c, slot, n);
+    if (c->snap_time) { c->snap_save_s += snap_now_s() - t0; ++c->snap_save_calls; }
 }
 
 static void kv_prune_dead(SplitCtx* c) {
@@ -335,6 +416,7 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
             const char* sh = getenv("SOLO_SNAP_HASH");
             c->snap_hash = !(sh && atoi(sh) == 0);
             c->snap_debug = env_int("SOLO_SNAP_DEBUG", 0) != 0;
+            c->snap_time = env_int("SOLO_SNAP_TIME", 0) != 0;
             if (c->snap_debug) fprintf(stderr, "solo_split: snap debug on\n");
         }
         ModelOptions oa;
@@ -433,6 +515,21 @@ void solo_split_request(void* h, const int* stop, int n_stop, int budget) {
 int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, float top_p, float min_p,
                        unsigned long long seed, int* computed) {
     auto* c = (SplitCtx*)h;
+    struct SnapTimeReport {
+        SplitCtx* c;
+        explicit SnapTimeReport(SplitCtx* x) : c(x) {
+            if (c && c->snap_time) {
+                c->snap_before_s = c->snap_restore_s = c->snap_save_s = 0;
+                c->snap_before_calls = c->snap_restore_calls = c->snap_save_calls = c->snap_rows = 0;
+            }
+        }
+        ~SnapTimeReport() {
+            if (c && c->snap_time)
+                fprintf(stderr, "solo_snap: time before_write=%.3f ms restore=%.3f ms save=%.3f ms calls=%llu/%llu/%llu rows=%llu\\n",
+                        c->snap_before_s * 1000.0, c->snap_restore_s * 1000.0, c->snap_save_s * 1000.0,
+                        c->snap_before_calls, c->snap_restore_calls, c->snap_save_calls, c->snap_rows);
+        }
+    } snap_time_report(c);
     try {
         c->sp.temp = temp;
         c->sp.top_k = top_k;
