@@ -1056,6 +1056,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
 
     def do_POST(self):
+        t_start = time.perf_counter()
         if not self._allowed():
             return None
         try:
@@ -1087,12 +1088,12 @@ class Handler(BaseHTTPRequestHandler):
             if chat:
                 ids, p["_in_think"], tools, choice = chat_prompt(p)
                 key = conversation_key(ids, p.get("_sys_end") or 0, self.headers.get("X-Conversation-Id"))
-                return self.respond(p, ids, True, tools, choice, key)
+                return self.respond(p, ids, True, tools, choice, key, t_start)
             if not isinstance(p.get("prompt", ""), str):
                 raise RequestError("prompt: must be a string")
             ids = TOK.encode(p.get("prompt", ""), add_special_tokens=False).ids
             key = conversation_key(ids, 0, self.headers.get("X-Conversation-Id"))
-            return self.respond(p, ids, False, key=key)
+            return self.respond(p, ids, False, key=key, t_start=t_start)
         except RequestError as e:
             return self._fail(400, str(e), what=e.code)
         except (serving.Gone, BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -1103,7 +1104,7 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             return self._json(500, serving.error(str(e), "server_error"))
 
-    def respond(self, p, ids, chat, tools=None, choice="auto", key=None):
+    def respond(self, p, ids, chat, tools=None, choice="auto", key=None, t_start=None):
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         check_length(ids, POOL.workers[0].engine.n_ctx)  # before any byte of a stream is sent
@@ -1153,7 +1154,13 @@ class Handler(BaseHTTPRequestHandler):
             p["_marks"] = MARKS
         if stream and p.get("return_progress"):
             p["_progress"] = progress
+        t_wait0 = time.perf_counter()
+        if t_start is None:
+            t_start = t_wait0
+        prep_ms = (t_wait0 - t_start) * 1000.0
         with client, POOL.turn(key or "", client, ids) as worker:
+            t_acquired = time.perf_counter()
+            queue_ms = (t_acquired - t_wait0) * 1000.0
             if stream and chat:
                 client.send(chunk({"role": "assistant", "content": ""}))
             try:
@@ -1170,6 +1177,19 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()  # the headers are out, so the error goes into the stream
                 client.send(serving.error(str(e), "server_error"))
                 return client.end()
+            t_done = time.perf_counter()
+            total_ms = (t_done - t_start) * 1000.0
+            other_ms = max(0.0, total_ms - prep_ms - queue_ms
+                           - float(r["timings"].get("prompt_ms", 0.0))
+                           - float(r["timings"].get("predicted_ms", 0.0)))
+            r["timings"].update({"prep_ms": round(prep_ms, 2), "queue_ms": round(queue_ms, 2),
+                                 "other_ms": round(other_ms, 2), "total_ms": round(total_ms, 2)})
+            if os.environ.get("SOLO_TIMING_LOG", "1") != "0":
+                print("solo: phases: prep %.1f ms, queue %.1f ms, prefill %.1f ms, decode %.1f ms, other %.1f ms, total %.1f ms"
+                      % (prep_ms, queue_ms, float(r["timings"].get("prompt_ms", 0.0)),
+                         float(r["timings"].get("predicted_ms", 0.0)), other_ms, total_ms),
+                      file=sys.stderr, flush=True)
+
             usage = {"prompt_tokens": r["n_prompt"], "completion_tokens": r["n_gen"], "total_tokens": r["n_prompt"] + r["n_gen"],
                      "prompt_tokens_details": {"cached_tokens": max(0, r["n_prompt"] - r["timings"]["prompt_n"])}}
             more = {"usage": usage, "timings": r["timings"]}
