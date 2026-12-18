@@ -101,16 +101,16 @@ __device__ __forceinline__ void gl_load(const uint8_t* __restrict__ row, int i, 
     } else if constexpr (T == T_Q5L || T == T_Q4L || T == T_Q6L || T == T_I4L) {
         const int l = i & 31;
         const uint8_t* base = row + (i >> 5) * ls_chunk_bytes<T>();
-        const uint32_t* wv = (const uint32_t*)base;
         constexpr int NW = T == T_Q5L ? 10 : T == T_Q6L ? 12 : 8;
 #pragma unroll
-        for (int j = 0; j < NW; ++j) r.w[j] = __ldg(wv + j * 32 + l);
+        for (int j = 0; j < NW; ++j) r.w[j] = ls_wldg<T>(base, l, j);
         if constexpr (T == T_Q4L || T == T_Q5L) {
-            const uint4 dv = __ldg((const uint4*)(wv + NW * 32 + (l & ~3)));
+            const uint32_t* dbase = (const uint32_t*)(base + ls_dreg_off<T>());
+            const uint4 dv = __ldg((const uint4*)(dbase + (l & ~3)));
             r.w[NW] = dv.x, r.w[NW + 1] = dv.y, r.w[NW + 2] = dv.z, r.w[NW + 3] = dv.w;
-            r.w[NW + 4] = __ldg(wv + NW * 32 + l);
+            r.w[NW + 4] = __ldg(dbase + l);
         } else if constexpr (T == T_Q6L) {
-            r.w[12] = __ldg(wv + 12 * 32 + l);
+            r.w[12] = ls_wldg<T>(base, l, 12);
             r.w[13] = __ldg((const uint16_t*)(base + 13 * 128) + l / 4);
         } else {
             const uint16_t* aux = (const uint16_t*)(base + 8 * 128);

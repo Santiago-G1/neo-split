@@ -226,11 +226,58 @@ __device__ __forceinline__ int select_top(int n, int top, G get, E emit) {
         prefix = sh_prefix;
         rem = sh_rem;
         mask |= 255u << shift;
-        __syncthreads();
     }
     const unsigned thr = prefix;
     int base = 0, eq_seen = 0;
     if (rem == sh_cnt) {
+        // Unique cutoff: cache each chunk's take mask, prefix per (chunk, warp) once, then emit without
+        // repeating a block scan per chunk. Keeps the same index order and emitted data.
+        constexpr int MAXC = 80, NW = 32;
+        __shared__ unsigned wmasks[MAXC][NW];
+        __shared__ unsigned short pfx[MAXC][NW];
+        __shared__ int ctot[MAXC], cbase[MAXC];
+        const int nc = (n + (int)blockDim.x - 1) / (int)blockDim.x;
+        if (nc <= MAXC) {
+            const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+            for (int c = 0; c < nc; ++c) {
+                const int b = c * (int)blockDim.x + (int)threadIdx.x;
+                unsigned u = 0;
+                const bool ok = b < n && get(b, &u);
+                const bool take = ok && u >= thr;
+                const unsigned m = __ballot_sync(0xffffffffu, take);
+                if (lane == 0) wmasks[c][wp] = m;
+            }
+            __syncthreads();
+            for (int c = wp; c < nc; c += (int)(blockDim.x >> 5)) {
+                const int z = __popc(wmasks[c][lane]);
+                int pref = z;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, pref, o);
+                    if (lane >= o) pref += y;
+                }
+                pfx[c][lane] = (unsigned short)pref;
+                if (lane == 31) ctot[c] = pref;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int acc = 0;
+                for (int c = 0; c < nc; ++c) { cbase[c] = acc; acc += ctot[c]; }
+            }
+            __syncthreads();
+            for (int c = 0; c < nc; ++c) {
+                const unsigned m = wmasks[c][wp];
+                if ((m >> lane) & 1u) {
+                    const int b = c * (int)blockDim.x + (int)threadIdx.x;
+                    const int before = wp ? (int)pfx[c][wp - 1] : 0;
+                    const int pos = cbase[c] + before + __popc(m & ((1u << lane) - 1u));
+                    unsigned u = 0;
+                    get(b, &u);
+                    emit(pos, b, u);
+                }
+            }
+            return cbase[nc - 1] + ctot[nc - 1];
+        }
         for (int b0 = 0; b0 < n; b0 += blockDim.x) {
             const int b = b0 + threadIdx.x;
             unsigned u = 0;
@@ -372,7 +419,8 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
     k_idx_q<<<dim3(T, heads), ID, 0, st>>>(q, q_norm, dpos, eps, rope_base, n_rot);
     const int nv = pos0 >= 0 ? std::min(nvmax, (pos0 + T) / 4 + 1) : nvmax;  // blocks in use: the score rows' length
     const int wb = 8;  // warps per block
-    const int gx = std::min(std::max(1, (nv + wb - 1) / wb), 256);
+    static const int gx_cap = env_int("SOLO_IDX_GX", 256);
+    const int gx = std::min(std::max(1, (nv + wb - 1) / wb), gx_cap);
     static const int tiled = env_int("SOLO_IDX_T", 1);  // 0 = the one-warp-per-(token, block) kernel for prompts too
     static const int two = env_int("SOLO_IDX_SEL2", 2 * TS);  // two-level selection for windows from this many blocks on (0 = off)
     const size_t fit = score_cap / nv;

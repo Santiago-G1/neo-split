@@ -1264,7 +1264,8 @@ void Model::prefetch_rows(const int* seq, int pos, int T) {
     }
 }
 
-void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred) {
+void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred,
+                    bool no_lead_sync) {
     Impl& I = *im;
     cudaStream_t st = I.st;
     if (T > I.max_T) {
@@ -1282,7 +1283,7 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
 
     // inputs: token embedding rows, PLE n-gram rows (both BF16, from the host maps) and the position, one upload
     const int E = hp.n_embd, NH = hp.ple_heads, D = hp.ple_dim;
-    CK(cudaStreamSynchronize(st));  // the pinned staging buffer is reused
+    if (!no_lead_sync) CK(cudaStreamSynchronize(st));  // the pinned staging buffer is reused
     const double dbg_t0 = now_s();
     static const int dbg_on = getenv("SOLO_DBG_EMBED") && atoi(getenv("SOLO_DBG_EMBED"));
     if (I.ngram_ssd) prefetch_rows(I.history.data(), pos0, T);  // all pages at once, so the copies below wait for one parallel read
@@ -1402,7 +1403,7 @@ void Model::last_logits(float* out) {
 }
 
 void Model::forward_res(const float* res_host, int T, int pos0, float* logits_host, bool all_logits,
-                        bool deferred) {
+                        bool deferred, bool no_sync) {
     Impl& I = *im;
     cudaStream_t st = I.st;
     const int HC = hp.hc * hp.n_embd;
@@ -1415,7 +1416,7 @@ void Model::forward_res(const float* res_host, int T, int pos0, float* logits_ho
         return;
     }
     if (pos0 + T > opt.max_ctx) throw std::runtime_error("context full");
-    CK(cudaStreamSynchronize(st));
+    if (!no_sync) CK(cudaStreamSynchronize(st));
     CK(cudaMemcpyAsync(I.res, res_host, (size_t)T * HC * 4, cudaMemcpyHostToDevice, st));
     *I.h_pos = pos0;
     CK(cudaMemcpyAsync(I.d_pos, I.h_pos, sizeof(int), cudaMemcpyHostToDevice, st));
@@ -1433,7 +1434,7 @@ void Model::forward_res(const float* res_host, int T, int pos0, float* logits_ho
     }
     body(T, pos0, sparse, all_logits, false, deferred);
     I.skip_embed = false;
-    CK(cudaStreamSynchronize(st));
+    if (!no_sync) CK(cudaStreamSynchronize(st));
     if (I.prof && T == I.prof_T) {
         for (size_t i = 1; i < I.evi; ++i) {
             float ms;

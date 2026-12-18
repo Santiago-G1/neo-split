@@ -171,20 +171,20 @@ __device__ __forceinline__ void dql(const uint8_t* __restrict__ row, int k, GnRa
         const uint32_t* wv = (const uint32_t*)base;
         if constexpr (T == T_Q5L || T == T_Q6L) {
             const int w0 = T == T_Q5L ? (5 * g8) >> 2 : 3 * (g8 >> 1);
-            r.a = __ldg(wv + w0 * 32 + l);
-            r.b = __ldg(wv + (w0 + 1) * 32 + l);
-            r.c = __ldg(wv + (w0 + 2) * 32 + l);
+            r.a = ls_wldg<T>(base, l, w0);
+            r.b = ls_wldg<T>(base, l, w0 + 1);
+            r.c = ls_wldg<T>(base, l, w0 + 2);
         } else {
-            r.a = __ldg(wv + g8 * 32 + l);
-            r.b = __ldg(wv + (g8 + 1) * 32 + l);
+            r.a = ls_wldg<T>(base, l, g8);
+            r.b = ls_wldg<T>(base, l, g8 + 1);
         }
         if constexpr (T == T_Q4L || T == T_Q5L) {
-            constexpr int DW = T == T_Q5L ? 10 : 8;
-            r.d = __ldg(wv + DW * 32 + l);
-            const uint4 dv = __ldg((const uint4*)(wv + DW * 32 + (l & ~3)));
+            const uint32_t* dbase = (const uint32_t*)(base + ls_dreg_off<T>());
+            r.d = __ldg(dbase + l);
+            const uint4 dv = __ldg((const uint4*)(dbase + (l & ~3)));
             r.e = dv.x, r.f = dv.y, r.g = dv.z, r.h = dv.w;
         } else if constexpr (T == T_Q6L) {
-            r.d = __ldg(wv + 12 * 32 + l);
+            r.d = ls_wldg<T>(base, l, 12);
             r.e = __ldg((const uint16_t*)(base + 13 * 128) + l / 4);
         } else {
             const uint16_t* aux = (const uint16_t*)(base + 8 * 128);

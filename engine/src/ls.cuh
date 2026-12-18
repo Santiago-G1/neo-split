@@ -26,14 +26,49 @@ template <int T> __host__ __device__ constexpr bool ls_type() { return T == T_Q4
 template <int T> __host__ __device__ constexpr int ls_words() { return T == T_Q4L ? 9 : T == T_Q5L ? 11 : T == T_Q6L ? 13 : 8; }
 template <int T> __host__ __device__ constexpr int ls_chunk_bytes() { return 8 * sb_bytes<T>(); }
 
-__device__ __forceinline__ uint32_t ls_ldcg(const uint32_t* p) {
-    uint32_t v;
-    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p));
+// Vectorized storage: each lane's words are grouped four at a time in lanes-contiguous regions
+// (a warp's uint4 load covers 512 B of consecutive lanes); scalar regions hold the last words.
+template <int T> __device__ __forceinline__ int ls_w_off(int l, int w) {
+    if constexpr (T == T_Q5L) {
+        if (w < 8) return (w >> 2) * 512 + l * 16 + (w & 3) * 4;
+        if (w < 10) return 1024 + l * 8 + (w - 8) * 4;
+        return 1280 + l * 4;
+    } else if constexpr (T == T_Q6L) {
+        if (w < 12) return (w >> 2) * 512 + l * 16 + (w & 3) * 4;
+        return 1536 + l * 4;
+    } else if constexpr (T == T_Q4L) {
+        if (w < 8) return (w >> 2) * 512 + l * 16 + (w & 3) * 4;
+        return 1024 + l * 4;
+    } else {
+        return (w >> 2) * 512 + l * 16 + (w & 3) * 4;
+    }
+}
+template <int T> __device__ __forceinline__ const uint32_t* ls_wptr(const uint8_t* base, int l, int w) {
+    return (const uint32_t*)(base + ls_w_off<T>(l, w));
+}
+template <int T> __device__ __forceinline__ uint32_t ls_wldg(const uint8_t* base, int l, int w) {
+    return __ldg(ls_wptr<T>(base, l, w));
+}
+template <int T> __host__ __device__ constexpr int ls_dreg_off() { return T == T_Q5L ? 1280 : 1024; }
+
+__device__ __forceinline__ uint4 ls_ldnc4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
-__device__ __forceinline__ uint32_t ls_ldcg16(const uint16_t* p) {
+__device__ __forceinline__ uint2 ls_ldnc2(const void* p) {
+    uint2 v;
+    asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t ls_ldnc32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint32_t ls_ldnc16(const void* p) {
     unsigned short v;
-    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint32_t ls_prmt(uint32_t a, uint32_t b, uint32_t sel) {
@@ -83,8 +118,8 @@ __global__ void k_ls_pack(const uint8_t* __restrict__ src, uint8_t* __restrict__
         k4_scale_min(2 * g, b + 4, sc0, m0);
         k4_scale_min(2 * g + 1, b + 4, sc1, m1);
         constexpr int NQ = T == T_Q4L ? 8 : 10;
-        for (int j = 0; j < NQ; ++j) wv[j * 32 + l] = q[j];
-        wv[NQ * 32 + l] = sc0 | (m0 << 6) | (sc1 << 12) | (m1 << 18) | ((uint32_t)b[g] << 24);
+        for (int j = 0; j < NQ; ++j) *(uint32_t*)(base + ls_w_off<T>(l, j)) = q[j];
+        *(uint32_t*)(base + ls_w_off<T>(l, NQ)) = sc0 | (m0 << 6) | (sc1 << 12) | (m1 << 18) | ((uint32_t)b[g] << 24);
     } else if constexpr (T == T_Q6L) {
         // block_q6_K: ql[128], qh[64], scales[16], d
         for (int w = 0; w < 64; ++w) {
@@ -94,9 +129,9 @@ __global__ void k_ls_pack(const uint8_t* __restrict__ src, uint8_t* __restrict__
             const uint32_t hi = (b[128 + 32 * ip + l32] >> (2 * qq)) & 3;
             put(w, low | (hi << 4), 6);
         }
-        for (int j = 0; j < 12; ++j) wv[j * 32 + l] = q[j];
+        for (int j = 0; j < 12; ++j) *(uint32_t*)(base + ls_w_off<T>(l, j)) = q[j];
         const uint8_t* scb = b + 192 + 4 * g;  // blocks are 2-byte aligned only
-        wv[12 * 32 + l] = scb[0] | (scb[1] << 8) | (scb[2] << 16) | ((uint32_t)scb[3] << 24);
+        *(uint32_t*)(base + ls_w_off<T>(l, 12)) = scb[0] | (scb[1] << 8) | (scb[2] << 16) | ((uint32_t)scb[3] << 24);
         if (g == 0) ((uint16_t*)(base + 13 * 128))[l / 4] = *(const uint16_t*)(b + 208);
     } else {
         // block_iq4_xs: d, scales_h (u16), scales_l[4], qs[128]
@@ -111,7 +146,7 @@ __global__ void k_ls_pack(const uint8_t* __restrict__ src, uint8_t* __restrict__
             const int ib = 2 * g + h;
             sc[h] = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xf) | (((sh >> (2 * ib)) & 3) << 4);
         }
-        for (int j = 0; j < 8; ++j) wv[j * 32 + l] = q[j];
+        for (int j = 0; j < 8; ++j) *(uint32_t*)(base + ls_w_off<T>(l, j)) = q[j];
         const uint32_t dn = (*(const uint16_t*)b >> (4 * g)) & 0xF;
         ((uint16_t*)(base + 8 * 128))[l] = (uint16_t)(sc[0] | (sc[1] << 6) | (dn << 12));
     }
@@ -148,8 +183,8 @@ __device__ __forceinline__ uint32_t ls_dd(const uint32_t* dw, int l) {
 template <> __device__ __forceinline__ void dq8<T_Q5L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
     SOLO_LS_DQ_HEAD(T_Q5L)
     const int bit0 = 40 * g8, w0 = bit0 / 32;
-    const uint32_t q[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
-    const uint32_t D = wv[10 * 32 + l], dd = ls_dd(wv + 10 * 32, l);
+    const uint32_t q[2] = {ls_wldg<T_Q5L>(base, l, w0), ls_wldg<T_Q5L>(base, l, w0 + 1)};
+    const uint32_t D = ls_wldg<T_Q5L>(base, l, 10), dd = ls_dd((const uint32_t*)(base + 1280), l);
     const half2 dm = *(const half2*)&dd;
     const float dall = __low2float(dm), dmin = __high2float(dm);
     const int h = g8 / 4;
@@ -162,8 +197,8 @@ template <> __device__ __forceinline__ void dq8<T_Q5L>(const uint8_t* __restrict
 
 template <> __device__ __forceinline__ void dq8<T_Q4L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
     SOLO_LS_DQ_HEAD(T_Q4L)
-    const uint32_t q = wv[g8 * 32 + l];
-    const uint32_t D = wv[8 * 32 + l], dd = ls_dd(wv + 8 * 32, l);
+    const uint32_t q = ls_wldg<T_Q4L>(base, l, g8);
+    const uint32_t D = ls_wldg<T_Q4L>(base, l, 8), dd = ls_dd((const uint32_t*)(base + 1024), l);
     const half2 dm = *(const half2*)&dd;
     const float dall = __low2float(dm), dmin = __high2float(dm);
     const int h = g8 / 4;
@@ -177,16 +212,16 @@ template <> __device__ __forceinline__ void dq8<T_Q4L>(const uint8_t* __restrict
 template <> __device__ __forceinline__ void dq8<T_Q6L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
     SOLO_LS_DQ_HEAD(T_Q6L)
     const int bit0 = 48 * g8, w0 = bit0 / 32;
-    const uint32_t q[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
+    const uint32_t q[2] = {ls_wldg<T_Q6L>(base, l, w0), ls_wldg<T_Q6L>(base, l, w0 + 1)};
     const float d = __half2float(((const __half*)(base + 13 * 128))[l / 4]);
-    const int8_t sc = (int8_t)(wv[12 * 32 + l] >> (8 * (g8 / 2)));
+    const int8_t sc = (int8_t)(ls_wldg<T_Q6L>(base, l, 12) >> (8 * (g8 / 2)));
 #pragma unroll
     for (int e = 0; e < 8; ++e) v[e] = d * sc * ((int8_t)ls_field(q, bit0 % 32 + 6 * e, 6) - 32);
 }
 
 template <> __device__ __forceinline__ void dq8<T_I4L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
     SOLO_LS_DQ_HEAD(T_I4L)
-    const uint32_t q = wv[g8 * 32 + l];
+    const uint32_t q = ls_wldg<T_I4L>(base, l, g8);
     const uint16_t* aux = (const uint16_t*)(base + 8 * 128);
     const uint2 a4 = *(const uint2*)(aux + (l & ~3));
     const uint32_t dbits = ((a4.x >> 12) & 0xF) | ((a4.x >> 28) << 4) | (((a4.y >> 12) & 0xF) << 8) | ((a4.y >> 28) << 12);
@@ -205,11 +240,30 @@ template <int T> struct LSRow {
 
 template <int T>
 __device__ __forceinline__ void ls_load(const uint8_t* __restrict__ chunk, int l, LSRow<T>& s) {
-    const uint32_t* wv = (const uint32_t*)chunk;
-#pragma unroll
-    for (int k = 0; k < ls_words<T>(); ++k) s.q[k] = ls_ldcg(wv + k * 32 + l);
-    if constexpr (T == T_Q6L) s.x = ls_ldcg16((const uint16_t*)(chunk + 13 * 128) + l / 4);
-    if constexpr (T == T_I4L) s.x = ls_ldcg16((const uint16_t*)(chunk + 8 * 128) + l);
+    if constexpr (T == T_Q5L) {
+        const uint4 a = ls_ldnc4(chunk + l * 16), b = ls_ldnc4(chunk + 512 + l * 16);
+        const uint2 c = ls_ldnc2(chunk + 1024 + l * 8);
+        s.q[0]=a.x; s.q[1]=a.y; s.q[2]=a.z; s.q[3]=a.w;
+        s.q[4]=b.x; s.q[5]=b.y; s.q[6]=b.z; s.q[7]=b.w;
+        s.q[8]=c.x; s.q[9]=c.y; s.q[10]=ls_ldnc32(chunk + 1280 + l * 4);
+    } else if constexpr (T == T_Q6L) {
+        const uint4 a = ls_ldnc4(chunk + l * 16), b = ls_ldnc4(chunk + 512 + l * 16), c = ls_ldnc4(chunk + 1024 + l * 16);
+        s.q[0]=a.x; s.q[1]=a.y; s.q[2]=a.z; s.q[3]=a.w;
+        s.q[4]=b.x; s.q[5]=b.y; s.q[6]=b.z; s.q[7]=b.w;
+        s.q[8]=c.x; s.q[9]=c.y; s.q[10]=c.z; s.q[11]=c.w;
+        s.q[12]=ls_ldnc32(chunk + 1536 + l * 4);
+        s.x=ls_ldnc16(chunk + 1664 + (l / 4) * 2);
+    } else if constexpr (T == T_Q4L) {
+        const uint4 a = ls_ldnc4(chunk + l * 16), b = ls_ldnc4(chunk + 512 + l * 16);
+        s.q[0]=a.x; s.q[1]=a.y; s.q[2]=a.z; s.q[3]=a.w;
+        s.q[4]=b.x; s.q[5]=b.y; s.q[6]=b.z; s.q[7]=b.w;
+        s.q[8]=ls_ldnc32(chunk + 1024 + l * 4);
+    } else {
+        const uint4 a = ls_ldnc4(chunk + l * 16), b = ls_ldnc4(chunk + 512 + l * 16);
+        s.q[0]=a.x; s.q[1]=a.y; s.q[2]=a.z; s.q[3]=a.w;
+        s.q[4]=b.x; s.q[5]=b.y; s.q[6]=b.z; s.q[7]=b.w;
+        s.x=ls_ldnc16(chunk + 1024 + l * 2);
+    }
 }
 
 // the super-block's (d, dmin) for Q4L/Q5L (bytes spread over the 4 lanes of a super-block), as 2 floats

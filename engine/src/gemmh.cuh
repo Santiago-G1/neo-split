@@ -105,8 +105,8 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
         for (int e = 0; e < 8; ++e) q[e] = (int)tb.kv[hi ? (q4[e] >> 4) : (q4[e] & 0xf)];
     } else if constexpr (T == T_Q4L) {
         SOLO_LS_DQ_HEAD(T_Q4L)
-        const uint32_t qw = wv[g8 * 32 + l];
-        const uint32_t D = wv[8 * 32 + l], dd = ls_dd(wv + 8 * 32, l);
+        const uint32_t qw = ls_wldg<T_Q4L>(base, l, g8);
+        const uint32_t D = ls_wldg<T_Q4L>(base, l, 8), dd = ls_dd((const uint32_t*)(base + 1024), l);
         const half2 dm = *(const half2*)&dd;
         const int h = g8 / 4;
         d = __low2float(dm) * (uint8_t)((D >> (12 * h)) & 63);
@@ -116,8 +116,8 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
     } else if constexpr (T == T_Q5L) {
         SOLO_LS_DQ_HEAD(T_Q5L)
         const int bit0 = 40 * g8, w0 = bit0 / 32;
-        const uint32_t qw[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
-        const uint32_t D = wv[10 * 32 + l], dd = ls_dd(wv + 10 * 32, l);
+        const uint32_t qw[2] = {ls_wldg<T_Q5L>(base, l, w0), ls_wldg<T_Q5L>(base, l, w0 + 1)};
+        const uint32_t D = ls_wldg<T_Q5L>(base, l, 10), dd = ls_dd((const uint32_t*)(base + 1280), l);
         const half2 dm = *(const half2*)&dd;
         const int h = g8 / 4;
         d = __low2float(dm) * (uint8_t)((D >> (12 * h)) & 63);
@@ -127,15 +127,15 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
     } else if constexpr (T == T_Q6L) {
         SOLO_LS_DQ_HEAD(T_Q6L)
         const int bit0 = 48 * g8, w0 = bit0 / 32;
-        const uint32_t qw[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
+        const uint32_t qw[2] = {ls_wldg<T_Q6L>(base, l, w0), ls_wldg<T_Q6L>(base, l, w0 + 1)};
         const float dsb = __half2float(((const __half*)(base + 13 * 128))[l / 4]);
-        const int8_t sc = (int8_t)(wv[12 * 32 + l] >> (8 * (g8 / 2)));
+        const int8_t sc = (int8_t)(ls_wldg<T_Q6L>(base, l, 12) >> (8 * (g8 / 2)));
         d = dsb * sc;
 #pragma unroll
         for (int e = 0; e < 8; ++e) q[e] = (int)((int8_t)ls_field(qw, bit0 % 32 + 6 * e, 6) - 32);
     } else if constexpr (T == T_I4L) {
         SOLO_LS_DQ_HEAD(T_I4L)
-        const uint32_t qw = wv[g8 * 32 + l];
+        const uint32_t qw = ls_wldg<T_I4L>(base, l, g8);
         const uint16_t* aux = (const uint16_t*)(base + 8 * 128);
         const uint2 a4 = *(const uint2*)(aux + (l & ~3));
         const uint32_t dbits = ((a4.x >> 12) & 0xF) | ((a4.x >> 28) << 4) | (((a4.y >> 12) & 0xF) << 8) | ((a4.y >> 28) << 12);

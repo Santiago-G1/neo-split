@@ -767,7 +767,7 @@ int solo_split_step(void* h, int* out, int cap) {
             } else {
                 c->a->activate();
                 kv_before_write(c, true, pos, 1);
-                c->a->forward(&last, 1, pos, nullptr, false);
+                c->a->forward(&last, 1, pos, nullptr, false, false, true);
                 memcpy(c->rbuf, c->a->stage_res(), (size_t)c->hc * 4);
             }
             const double dq1 = now_s();
@@ -806,7 +806,7 @@ int solo_split_step(void* h, int* out, int cap) {
                     try {
                         c->a->activate();
                         kv_before_write(c, true, pos + 1, 1);
-                        c->a->forward(&d, 1, pos + 1, nullptr, false);
+                        c->a->forward(&d, 1, pos + 1, nullptr, false, false, true);
                     } catch (...) {
                         ok = false;
                     }
@@ -818,7 +818,7 @@ int solo_split_step(void* h, int* out, int cap) {
             const double dq2 = now_s();
             c->b->activate();
             kv_before_write(c, false, pos, 1);
-            c->b->forward_res(c->rbuf, 1, pos, nullptr, false);
+            c->b->forward_res(c->rbuf, 1, pos, nullptr, false, false, true);
             const double dq3 = now_s();
             int s = -1;
             c->b->sample(1, c->sp, c->seed + c->pos, &s, nullptr);

@@ -79,10 +79,11 @@ public:
     // Run T tokens at positions pos0..pos0+T-1 of the single sequence. Writes logits for the last token, or for all
     // T tokens if all_logits (host buffer, T*n_vocab floats).
     // deferred: draft verification, the recurrent state is not advanced until commit(n) (n <= T <= 8)
-    void forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred = false);
+    void forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred = false,
+                 bool no_lead_sync = false);
     // A later stage of a layer split: takes the residual rows (T * hc * n_embd floats, host) instead of tokens.
     void forward_res(const float* res_host, int T, int pos0, float* logits_host, bool all_logits,
-                     bool deferred = false);
+                     bool deferred = false, bool no_sync = false);
     // The residual of the last forward call, on pinned host memory (T * hc * n_embd floats); the first stage's output.
     const float* stage_res() const;
     // Vision: decoder rows (n_tok * n_embd floats, host) take the place of the token embeddings of the

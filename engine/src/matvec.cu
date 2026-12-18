@@ -714,7 +714,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
     if (staged && W.row_bytes % 4 == 0 && ((uintptr_t)W.d & 3) == 0) {
         const int nsb = (int)(W.K / 256);
         static const int r_force = env_int("SOLO_MV_R", 0);
-        int R = nr >= 8192 ? 4 : (nr >= 2048 ? 2 : 1);
+        int R = (nr >= 8192 && nc > 1) ? 4 : (nr >= 2048 ? 2 : 1);
         if (r_force) R = std::min(R, r_force);
         static const int r_wide = env_int("SOLO_MV_RWIDE", 4);
         if (nc > 4) R = std::min(R, r_wide);
@@ -733,7 +733,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         }
         const long nunits = warps * P;
         int* cnt = P > 1 && !p_out && nc == 1 ? sk_cnt(warps) : nullptr;
-        static const int max_blocks = env_int("SOLO_MV_BLOCKS", 224);
+        static const int max_blocks = env_int("SOLO_MV_BLOCKS", 392);
         // short rows: every row group its own warp (a persistent loop never fills its pipeline on 1-2 super-blocks)
         const long cap = W.K <= 512 ? (1L << 30) : max_blocks;
         dim3 grid((unsigned)std::min<long>((nunits + SWPB - 1) / SWPB, cap));

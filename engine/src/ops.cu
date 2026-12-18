@@ -1395,6 +1395,224 @@ __global__ void __launch_bounds__(SGW * 32) k_moe_down(const uint8_t* __restrict
 }
 
 
+// Vectorized fetch variants for the production expert types: 16-byte coalesced row loads into registers,
+// staged to the same shared row layout; the dotq decode and per-row accumulation order are unchanged.
+template <int TG>
+__global__ void __launch_bounds__(SGW * 32) k_moe_gate_up_v(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
+                                                          size_t rbg, size_t rbu, int M, const float* __restrict__ x,
+                                                          const int* __restrict__ ids, float* __restrict__ h,
+                                                          int n_used, int nunits) {
+    constexpr int RB = 8 * sb_bytes<TG>();
+    constexpr int VEC = RB / 16;
+    constexpr int NV = (VEC + 31) / 32;
+    constexpr int RW = rw_gu<TG>();
+    static_assert(RB % 16 == 0, "moe gate/up row must be 16-byte aligned");
+    __shared__ __align__(16) uint32_t sm[SGW][2][RW * 32];
+    __shared__ __align__(16) uint32_t tabs[qtab_words<TG>() > 0 ? qtab_words<TG>() : 1];
+    const QTab tb = qtab_load<TG>(tabs);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
+    uint4 rg[NV], ru[NV];
+    auto fetch = [&](int u) {
+        const int ts = u / M, r = u % M;
+        const int e = ids[ts];
+        const uint4* vg = (const uint4*)(Wg + ((size_t)e * M + r) * rbg);
+        const uint4* vu = (const uint4*)(Wu + ((size_t)e * M + r) * rbu);
+#pragma unroll
+        for (int k = 0; k < NV; ++k) {
+            const int v = lane + 32 * k;
+            if (v < VEC) {
+                rg[k] = ldw128(vg + v);
+                ru[k] = ldw128(vu + v);
+            }
+        }
+    };
+    int u = blockIdx.x * SGW + wi;
+    const int stride = gridDim.x * SGW;
+    if (u >= nunits) return;
+    fetch(u);
+    while (true) {
+        __syncwarp();
+#pragma unroll
+        for (int k = 0; k < NV; ++k) {
+            const int v = lane + 32 * k;
+            if (v < VEC) {
+                *(uint4*)&sm[wi][0][4 * v] = rg[k];
+                *(uint4*)&sm[wi][1][4 * v] = ru[k];
+            }
+        }
+        __syncwarp();
+        const int cur = u;
+        u += stride;
+        if (u < nunits) fetch(u);
+        const int ts = cur / M, r = cur % M, t = ts / n_used;
+        const float* xt = x + (size_t)t * 2048;
+        float ag[1] = {0.f}, au[1] = {0.f};
+#pragma unroll
+        for (int sb = 0; sb < 8; ++sb) {
+            float xv[1][8];
+            const float4* xp = (const float4*)(xt + sb * 256 + lane * 8);
+            const float4 a = __ldg(xp), b = __ldg(xp + 1);
+            xv[0][0] = a.x; xv[0][1] = a.y; xv[0][2] = a.z; xv[0][3] = a.w;
+            xv[0][4] = b.x; xv[0][5] = b.y; xv[0][6] = b.z; xv[0][7] = b.w;
+            dotq<TG, 1>((const uint8_t*)sm[wi][0], sb, lane, xv, ag, tb);
+            dotq<TG, 1>((const uint8_t*)sm[wi][1], sb, lane, xv, au, tb);
+        }
+        const float g = warp_sum(ag[0]);
+        const float uu = warp_sum(au[0]);
+        if (lane == 0) h[(size_t)ts * M + r] = silu(g) * uu;
+        if (u >= nunits) break;
+    }
+}
+
+template <int TD>
+__global__ void __launch_bounds__(SGW * 32) k_moe_down_v(const uint8_t* __restrict__ Wd, size_t rb, int M,
+                                                       const float* __restrict__ h, const int* __restrict__ ids,
+                                                       const float* __restrict__ w, float* __restrict__ y, int nunits) {
+    constexpr int RB = 2 * sb_bytes<TD>();
+    constexpr int VEC = RB / 16;
+    constexpr int NV = (VEC + 31) / 32;
+    constexpr int RW = rw_dn<TD>();
+    static_assert(RB % 16 == 0, "moe down row must be 16-byte aligned");
+    __shared__ __align__(16) uint32_t sm[SGW][8][RW * 32];
+    __shared__ __align__(16) uint32_t tabs[qtab_words<TD>() > 0 ? qtab_words<TD>() : 1];
+    const QTab tb = qtab_load<TD>(tabs);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
+    uint4 rr[8][NV];
+    auto fetch = [&](int u) {
+        const int t = u / M, r = u % M;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const uint4* vsrc = (const uint4*)(Wd + ((size_t)ids[t * 8 + s] * M + r) * rb);
+#pragma unroll
+            for (int k = 0; k < NV; ++k) {
+                const int v = lane + 32 * k;
+                if (v < VEC) rr[s][k] = ldw128(vsrc + v);
+            }
+        }
+    };
+    int u = blockIdx.x * SGW + wi;
+    const int stride = gridDim.x * SGW;
+    if (u >= nunits) return;
+    fetch(u);
+    while (true) {
+        __syncwarp();
+#pragma unroll
+        for (int s = 0; s < 8; ++s)
+#pragma unroll
+            for (int k = 0; k < NV; ++k) {
+                const int v = lane + 32 * k;
+                if (v < VEC) *(uint4*)&sm[wi][s][4 * v] = rr[s][k];
+            }
+        __syncwarp();
+        const int cur = u;
+        u += stride;
+        if (u < nunits) fetch(u);
+        const int t = cur / M, r = cur % M;
+        float acc = 0.f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const float* ht = h + ((size_t)t * 8 + s) * 512;
+            float a1[1] = {0.f};
+#pragma unroll
+            for (int sb = 0; sb < 2; ++sb) {
+                float xv[1][8];
+                const float4* xp = (const float4*)(ht + sb * 256 + lane * 8);
+                const float4 p = xp[0], q = xp[1];
+                xv[0][0] = p.x; xv[0][1] = p.y; xv[0][2] = p.z; xv[0][3] = p.w;
+                xv[0][4] = q.x; xv[0][5] = q.y; xv[0][6] = q.z; xv[0][7] = q.w;
+                dotq<TD, 1>((const uint8_t*)sm[wi][s], sb, lane, xv, a1, tb);
+            }
+            acc += warp_sum(a1[0]) * w[t * 8 + s];
+        }
+        if (lane == 0) y[(size_t)t * M + r] = acc;
+        if (u >= nunits) break;
+    }
+}
+
+// Slot-streamed down kernel for Q4_K: one R-row tile per unit, one expert slot staged at a time.
+// The next slot's rows are loaded while the current slot's rows are dotted, so registers/shared stay small;
+// the per-row reduction order is the old kernel's (slot order, dot over both super-blocks, then warp_sum).
+template <int TD, int R>
+__global__ void __launch_bounds__(SGW * 32) k_moe_down_s(const uint8_t* __restrict__ Wd, size_t rb, int M,
+                                                       const float* __restrict__ h, const int* __restrict__ ids,
+                                                       const float* __restrict__ w, float* __restrict__ y, int nunits,
+                                                       int ntiles) {
+    constexpr int RB = 2 * sb_bytes<TD>();
+    constexpr int VEC = RB / 16;
+    constexpr int VN = R * VEC;
+    constexpr int NV = (VN + 31) / 32;
+    constexpr int RW = rw_dn<TD>();
+    static_assert(RB % 16 == 0, "moe down row must be 16-byte aligned");
+    __shared__ __align__(16) uint32_t sm[SGW][R][RW * 32];
+    __shared__ __align__(16) uint32_t tabs[qtab_words<TD>() > 0 ? qtab_words<TD>() : 1];
+    const QTab tb = qtab_load<TD>(tabs);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
+    uint4 rr[NV];
+    auto fetch_slot = [&](int unit, int s) {
+        const int t = unit / ntiles, r0 = (unit % ntiles) * R;
+        const int e = ids[t * 8 + s];
+        const uint4* vsrc = (const uint4*)(Wd + ((size_t)e * M + r0) * rb);
+#pragma unroll
+        for (int k = 0; k < NV; ++k) {
+            const int v = lane + 32 * k;
+            if (v < VN) rr[k] = ldw128(vsrc + v);
+        }
+    };
+    int unit = blockIdx.x * SGW + wi;
+    const int stride = gridDim.x * SGW;
+    if (unit >= nunits) return;
+    fetch_slot(unit, 0);
+    while (true) {
+        const int t = unit / ntiles, tile = unit % ntiles, r0 = tile * R;
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            __syncwarp();
+#pragma unroll
+            for (int k = 0; k < NV; ++k) {
+                const int v = lane + 32 * k;
+                if (v < VN) {
+                    const int r = v / VEC, vw = v % VEC;
+                    *(uint4*)&sm[wi][r][4 * vw] = rr[k];
+                }
+            }
+            __syncwarp();
+            const int ns = (s == 7) ? 0 : s + 1;
+            const int nu = (s == 7) ? unit + stride : unit;
+            if (nu < nunits) fetch_slot(nu, ns);
+            const float* ht = h + ((size_t)t * 8 + s) * 512;
+            float a[R][1];
+#pragma unroll
+            for (int r = 0; r < R; ++r) a[r][0] = 0.f;
+#pragma unroll
+            for (int sb = 0; sb < 2; ++sb) {
+                float xv[1][8];
+                const float4* xp = (const float4*)(ht + sb * 256 + lane * 8);
+                const float4 p = __ldg(xp), q = __ldg(xp + 1);
+                xv[0][0] = p.x; xv[0][1] = p.y; xv[0][2] = p.z; xv[0][3] = p.w;
+                xv[0][4] = q.x; xv[0][5] = q.y; xv[0][6] = q.z; xv[0][7] = q.w;
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    dotq<TD, 1>((const uint8_t*)sm[wi][r], sb, lane, xv, a[r], tb);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] += warp_sum(a[r][0]) * w[t * 8 + s];
+            __syncwarp();
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) y[(size_t)t * M + r0 + r] = acc[r];
+        }
+        if (unit + stride >= nunits) break;
+        unit += stride;
+    }
+}
+
 // I3L experts (i3l.cuh), decode and windows (T tokens x 8 slots). gate/up: unit = (slot, R rows), K = 2048, the
 // next unit's slices loaded while the current one is computed; h[slot][row] = silu(g) * u as k_moe_gate_up.
 constexpr int I3_R = 2;
@@ -2165,7 +2383,7 @@ void launch_shared(const DW& g, const DW& u, const DW& d, const float* wsg, cons
         if (on && g.K == 2048 && d.K == 512 && d.M % 4 == 0) {
             k_q8l_shared_gu<4><<<dim3((unsigned)((g.M + 1 + 3) / 4), (unsigned)T), 128, 0, st>>>(
                 g.d, u.d, g.row_bytes, (int)g.M, wsg, x, h, sg);
-            k_q8l_shared_down<1, 4><<<dim3((unsigned)((d.M + 15) / 16), (unsigned)T), 128, 0, st>>>(
+            k_q8l_shared_down<1, 2><<<dim3((unsigned)((d.M + 7) / 8), (unsigned)T), 128, 0, st>>>(
                 d.d, d.row_bytes, (int)d.M, h, sg, moe);
             return;
         }
@@ -2399,6 +2617,15 @@ void launch_gate_up_u(const DW& g, const DW& u, const float* x, const int* ids, 
             return;
         }
     }
+    if constexpr (TG == T_IQ4_XS) {
+        if (g.row_bytes == (size_t)(8 * sb_bytes<TG>()) && u.row_bytes == g.row_bytes) {
+            const int nunits = (int)g.M * T * n_used;
+            const int blocks = std::min(MOE_BLOCKS, (nunits + SGW - 1) / SGW);
+            k_moe_gate_up_v<TG><<<blocks, SGW * 32, 0, st>>>(g.d, u.d, g.row_bytes, u.row_bytes, (int)g.M, x, ids, h,
+                                                             n_used, nunits);
+            return;
+        }
+    }
     const int nunits = (int)g.M * T * n_used;
     const int blocks = std::min(MOE_BLOCKS, (nunits + SGW - 1) / SGW);
     k_moe_gate_up<TG><<<blocks, SGW * 32, 0, st>>>(g.d, u.d, g.row_bytes, u.row_bytes, (int)g.M, x, ids, h,
@@ -2414,6 +2641,33 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
             const int per = ((int)d.M + XD_BPT * XD_NW - 1) / (XD_BPT * XD_NW);
             k_xd_dn<TD><<<dim3(XD_BPT, T), XD_NW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, per);
             return;
+        }
+    }
+    if constexpr (TD == T_Q4_K) {
+        if (d.row_bytes == (size_t)(2 * sb_bytes<TD>())) {
+            static const int rsel = env_int("SOLO_MOE_R", 1);
+            static const int bcap = env_int("SOLO_MOE_DN_BLOCKS", 256);
+            if (rsel == 1) {
+                const int units = (int)d.M * T;
+                const int blocks = std::min(bcap, (units + SGW - 1) / SGW);
+                k_moe_down_s<TD, 1><<<blocks, SGW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, units,
+                                                                 (int)d.M);
+                return;
+            }
+            if (rsel == 2 && d.M % 2 == 0) {
+                const int ntiles = (int)d.M / 2, units = ntiles * T;
+                const int blocks = std::min(bcap, (units + SGW - 1) / SGW);
+                k_moe_down_s<TD, 2><<<blocks, SGW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, units,
+                                                                 ntiles);
+                return;
+            }
+            if (rsel == 4 && d.M % 4 == 0) {
+                const int ntiles = (int)d.M / 4, units = ntiles * T;
+                const int blocks = std::min(bcap, (units + SGW - 1) / SGW);
+                k_moe_down_s<TD, 4><<<blocks, SGW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, units,
+                                                                 ntiles);
+                return;
+            }
         }
     }
     const int nunits = (int)d.M * T;
@@ -2842,8 +3096,13 @@ void shared_gu_router(const DW& g, const DW& u, const float* wsg, const DW& rout
         g.d, u.d, g.row_bytes, (int)g.M, wsg, x, h, sg, (const float*)router.d, rlog, NR);
 }
 void shared_down_q8l(const DW& d, const float* h, const float* sg, float* moe, int T, cudaStream_t st) {
-    k_q8l_shared_down<1, 4><<<dim3((unsigned)((d.M + 15) / 16), (unsigned)T), 128, 0, st>>>(d.d, d.row_bytes, (int)d.M,
-                                                                                         h, sg, moe);
+    static const int r = env_int("SOLO_SHD_R", 2);
+    if (r == 1)
+        k_q8l_shared_down<1, 1><<<dim3((unsigned)((d.M + 3) / 4), (unsigned)T), 128, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, sg, moe);
+    else if (r == 2)
+        k_q8l_shared_down<1, 2><<<dim3((unsigned)((d.M + 7) / 8), (unsigned)T), 128, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, sg, moe);
+    else
+        k_q8l_shared_down<1, 4><<<dim3((unsigned)((d.M + 15) / 16), (unsigned)T), 128, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, sg, moe);
 }
 
 void shared_ffn(const DW& g, const DW& u, const DW& d, const float* wsg, const float* x, float* h, float* sg,
