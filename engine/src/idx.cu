@@ -186,6 +186,19 @@ __device__ __forceinline__ int select_top(int n, int top, G get, E emit) {
     __shared__ int sh_rem, sh_cnt;
     unsigned prefix = 0, mask = 0;
     int rem = top;
+    if (n <= top) {  // all valid entries; the radix cutoff never triggers when there are fewer than top
+        int base = 0;
+        for (int b0 = 0; b0 < n; b0 += blockDim.x) {
+            const int b = b0 + threadIdx.x;
+            unsigned u = 0;
+            const bool ok = b < n && get(b, &u);
+            int tot;
+            const int pos = bscan((int)ok, &tot);
+            if (ok) emit(base + pos, b, u);
+            base += tot;
+        }
+        return base;
+    }
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
         __syncthreads();
