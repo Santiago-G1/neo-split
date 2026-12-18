@@ -589,7 +589,8 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         std::vector<PeriodSnap> periods;
         static const int sub_n = env_int("SOLO_SPLIT_SUBCHUNK", 3);
         static const int sub_min = env_int("SOLO_SPLIT_SUBCHUNK_MIN", 384);
-        static const int sub_max = env_int("SOLO_SPLIT_SUBCHUNK_MAX", 768);
+        // T >= 768 takes the MoE MBT=32 path (model.cu); splitting it loses those tiles.
+        static const int sub_max = env_int("SOLO_SPLIT_SUBCHUNK_MAX", 767);
         const bool small_pipe = sub_n > 1 && tn > 0 && tn <= batch && tn >= sub_min && tn <= sub_max;
         int chunk = batch;
         if (small_pipe) {
