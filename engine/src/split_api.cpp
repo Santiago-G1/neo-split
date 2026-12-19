@@ -121,6 +121,9 @@ struct SplitCtx {
     bool snap_time = false;
     double snap_before_s = 0, snap_restore_s = 0, snap_save_s = 0;
     unsigned long long snap_before_calls = 0, snap_restore_calls = 0, snap_save_calls = 0, snap_rows = 0;
+    long long snap_requests = 0, snap_seq_hits = 0, snap_snapshot_hits = 0, snap_periodic_hits = 0;
+    long long snap_misses = 0, snap_evictions = 0, snap_periodic_evictions = 0, snap_end_evictions = 0;
+    long long snap_reused_tokens = 0;
     long long spec_try = 0, spec_hit = 0;
     // MTP drafting: the last stage carries the MTP block (SOLO_SPLIT_MTP=1); the draft chain uses its
     // logits exactly like the single-card Generator does.
@@ -183,6 +186,8 @@ struct SplitCtx {
 };
 
 static void kv_mark_dead(SplitCtx* c, bool stage_a, int slot) {
+    ++c->snap_evictions;
+    if (slot < c->snap_period_n) ++c->snap_periodic_evictions; else ++c->snap_end_evictions;
     if (c->snap_debug)
         fprintf(stderr, "solo_snap: kv_dead stage=%c slot=%d pos=%lld bytes=%zu\n", stage_a ? 'A' : 'B', slot,
                 (long long)c->snap_pos[slot], (stage_a ? c->kv_a : c->kv_b)[slot].bytes);
@@ -545,6 +550,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->a_spec = false;
         }
         const size_t n_prompt = (size_t)n;
+        if (n_prompt > 0) ++c->snap_requests;
         const size_t L = c->seq.size();
         const bool cur_has_img = !c->img_spans.empty();
         size_t k = 0;
@@ -634,7 +640,11 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->indexed = 0;
             c->seq_h = {HASH_A0, HASH_B0};
         };
+        bool snap_loaded = false;
         auto load_snap = [&](int slot) {
+            snap_loaded = true;
+            ++c->snap_snapshot_hits;
+            if (slot < c->snap_period_n) ++c->snap_periodic_hits;
             c->a->activate();
             kv_restore(c, true, slot);
             c->a->load_state_dev(c->snap_a[slot]);
@@ -675,6 +685,11 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             reset_seq();
             k = 0;
         }
+        if (!snap_loaded) {
+            if (token_seq_ok && cur_hash_ok && k > 0) ++c->snap_seq_hits;
+            else ++c->snap_misses;
+        }
+        c->snap_reused_tokens += (long long)k;
         if (c->snap_debug)
             fprintf(stderr, "solo_snap: chosen k=%zu n=%zu computed=%zu branch=%s%s\n", k, n_prompt,
                     n_prompt - k, token_seq_ok && cur_hash_ok ? "seq-extend" : (best_slot >= 0 ? "snapshot" : "reset"),
@@ -1088,6 +1103,15 @@ void solo_split_draft_stats(void* h, long* s) {
     s[1] = c->n_drafted;
     s[2] = c->n_accepted;
     s[3] = c->n_emitted;
+}
+
+// [requests, seq_hits, snapshot_hits, periodic_hits, misses, evictions, periodic_evictions, end_evictions, reused_tokens]
+void solo_split_snap_stats(void* h, long* s) {
+    auto* c = (SplitCtx*)h;
+    s[0] = (long)c->snap_requests; s[1] = (long)c->snap_seq_hits; s[2] = (long)c->snap_snapshot_hits;
+    s[3] = (long)c->snap_periodic_hits; s[4] = (long)c->snap_misses; s[5] = (long)c->snap_evictions;
+    s[6] = (long)c->snap_periodic_evictions; s[7] = (long)c->snap_end_evictions;
+    s[8] = (long)c->snap_reused_tokens;
 }
 
 void solo_split_reset(void* h) {

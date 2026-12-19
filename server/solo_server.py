@@ -347,6 +347,9 @@ class SplitEngine:
         self.can_cancel = hasattr(L, "solo_split_cancel")
         if self.can_cancel:
             L.solo_split_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.can_snap_stats = hasattr(L, "solo_split_snap_stats")
+        if self.can_snap_stats:
+            L.solo_split_snap_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         self.can_progress = False
         self.n_embd_vis = 0
 
@@ -425,6 +428,15 @@ class SplitEngine:
         s = (ctypes.c_long * 4)()
         self.L.solo_split_draft_stats(self.h, s)
         return list(s)
+
+    def snap_stats(self):
+        if not self.can_snap_stats:
+            return {}
+        s = (ctypes.c_long * 9)()
+        self.L.solo_split_snap_stats(self.h, s)
+        return dict(zip(("requests", "seq_hits", "snapshot_hits", "periodic_hits", "misses",
+                         "evictions", "periodic_evictions", "end_evictions", "reused_tokens"),
+                        (int(x) for x in s)))
 
     def kv(self):
         return None
@@ -1052,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "n_ctx": e.n_ctx, "batch": e.n_batch,
                                     "vram_free": v[0], "vram_free_at_start": v[1], "kv_stream": e.kv(),
                                     "conversations": e.parked(), "storage": e.stored(),
-                                    "cards": POOL.stats()})
+                                    "snapshots": e.snap_stats(), "cards": POOL.stats()})
         return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
 
     def do_POST(self):
