@@ -283,13 +283,13 @@ __global__ void __launch_bounds__(288) k_pv72(const float* __restrict__ A, int l
 #pragma unroll
         for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
     const int tid = tx + ty * 18;
-    const int a_row = tid & 127, a_k = (tid >> 7) * 4;  // first 256 threads: 8 k each, in two float4
+    const int a_row = tid & 127, a_k = (tid >> 7) * 8;  // first 256 threads: 8 contiguous k, two float4
     auto ldA = [&](int k0, float4& x, float4& y) {
         x = make_float4(0.f, 0.f, 0.f, 0.f);
         y = x;
         if (tid < 256 && m0 + a_row < M) {
             if (k0 + a_k + 3 < K) x = *(const float4*)(A + (size_t)(m0 + a_row) * lda + k0 + a_k);
-            if (k0 + a_k + 11 < K) y = *(const float4*)(A + (size_t)(m0 + a_row) * lda + k0 + a_k + 8);
+            if (k0 + a_k + 7 < K) y = *(const float4*)(A + (size_t)(m0 + a_row) * lda + k0 + a_k + 4);
         }
     };
     auto ldB = [&](int k0, float& x0, float& x1, float& x2, float& x3) {
@@ -306,7 +306,7 @@ __global__ void __launch_bounds__(288) k_pv72(const float* __restrict__ A, int l
     ldB(0, pb0, pb1, pb2, pb3);
     if (tid < 256) {
         As[a_k][a_row] = pa0.x; As[a_k + 1][a_row] = pa0.y; As[a_k + 2][a_row] = pa0.z; As[a_k + 3][a_row] = pa0.w;
-        As[a_k + 8][a_row] = pa1.x; As[a_k + 9][a_row] = pa1.y; As[a_k + 10][a_row] = pa1.z; As[a_k + 11][a_row] = pa1.w;
+        As[a_k + 4][a_row] = pa1.x; As[a_k + 5][a_row] = pa1.y; As[a_k + 6][a_row] = pa1.z; As[a_k + 7][a_row] = pa1.w;
     }
     {
         const float* v[4] = {&pb0, &pb1, &pb2, &pb3};
@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(288) k_pv72(const float* __restrict__ A, int l
         __syncthreads();
         if (tid < 256) {
             As[a_k][a_row] = pa0.x; As[a_k + 1][a_row] = pa0.y; As[a_k + 2][a_row] = pa0.z; As[a_k + 3][a_row] = pa0.w;
-            As[a_k + 8][a_row] = pa1.x; As[a_k + 9][a_row] = pa1.y; As[a_k + 10][a_row] = pa1.z; As[a_k + 11][a_row] = pa1.w;
+            As[a_k + 4][a_row] = pa1.x; As[a_k + 5][a_row] = pa1.y; As[a_k + 6][a_row] = pa1.z; As[a_k + 7][a_row] = pa1.w;
         }
         {
             const float* v[4] = {&pb0, &pb1, &pb2, &pb3};
@@ -382,7 +382,8 @@ __global__ void __launch_bounds__(256) k_gemm_q(const float* __restrict__ A, int
         for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
     const int tid = tx + ty * 16;
     const int a_row = tid & 127, a_k = (tid >> 7) * 8;   // A: two threads per row, 8 k each
-    const int w_row = tid & 63, w_k = (tid >> 6) * 4;    // W: one thread per row, 4 k
+    const int w_row = tid >> 2, w_k = (tid & 3) * 4;    // W: four threads per row, coalesced along k
+    const int w_col = (w_row & 15) * 4 + (w_row >> 4);  // coalesced stores, aligned shared groups
 
     auto ld_a = [&](int k0, float4& x, float4& y) {
         const int kk = k0 + a_k;
@@ -408,7 +409,7 @@ __global__ void __launch_bounds__(256) k_gemm_q(const float* __restrict__ A, int
     As[a_k + 2][a_row] = pa0.z; As[a_k + 3][a_row] = pa0.w;
     As[a_k + 4][a_row] = pa1.x; As[a_k + 5][a_row] = pa1.y;
     As[a_k + 6][a_row] = pa1.z; As[a_k + 7][a_row] = pa1.w;
-    Ws[w_k][w_row] = pw0.x; Ws[w_k + 1][w_row] = pw0.y; Ws[w_k + 2][w_row] = pw0.z; Ws[w_k + 3][w_row] = pw0.w;
+    Ws[w_k][w_col] = pw0.x; Ws[w_k + 1][w_col] = pw0.y; Ws[w_k + 2][w_col] = pw0.z; Ws[w_k + 3][w_col] = pw0.w;
     __syncthreads();
     for (int k0 = 0; k0 < K; k0 += BK) {
         const int next = k0 + BK;
@@ -431,7 +432,7 @@ __global__ void __launch_bounds__(256) k_gemm_q(const float* __restrict__ A, int
         As[a_k + 2][a_row] = pa0.z; As[a_k + 3][a_row] = pa0.w;
         As[a_k + 4][a_row] = pa1.x; As[a_k + 5][a_row] = pa1.y;
         As[a_k + 6][a_row] = pa1.z; As[a_k + 7][a_row] = pa1.w;
-        Ws[w_k][w_row] = pw0.x; Ws[w_k + 1][w_row] = pw0.y; Ws[w_k + 2][w_row] = pw0.z; Ws[w_k + 3][w_row] = pw0.w;
+        Ws[w_k][w_col] = pw0.x; Ws[w_k + 1][w_col] = pw0.y; Ws[w_k + 2][w_col] = pw0.z; Ws[w_k + 3][w_col] = pw0.w;
         __syncthreads();
     }
 #pragma unroll
@@ -440,7 +441,7 @@ __global__ void __launch_bounds__(256) k_gemm_q(const float* __restrict__ A, int
         if (m >= M) break;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-            const int n = n0 + tx * 4 + j;
+            const int n = n0 + tx + 16 * j;
             if (n >= N) continue;
             float v = acc[i][j] + (bias ? bias[n] : 0.f);
             if (act == 1) v = 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
