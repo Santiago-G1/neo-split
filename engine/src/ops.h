@@ -64,10 +64,12 @@ void gate_sigmoid_mul(float* o, const float* qf, int T, int n_head, int head_dim
 
 // MoE
 void router_topk(const float* logits, int* ids, float* w, int T, int n_expert, int n_used, cudaStream_t st);
+void router_topk_shared_down(const float* logits, int* ids, float* w, const DW& d, const float* h, const float* sg,
+                            float* moe, int T, int n_expert, int n_used, cudaStream_t st);
 void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float* h, int T, int n_used,
                  cudaStream_t st);
 void moe_down(const DW& d, const float* h, const int* ids, const float* w, float* y, int T, int n_used,
-              cudaStream_t st);
+              cudaStream_t st, bool accum = false);
 void silu_mul(const float* g, const float* u, float* h, int n, cudaStream_t st);
 void ffn_combine(float* moe, const float* sh, const float* sg, int T, int n_embd, cudaStream_t st);
 

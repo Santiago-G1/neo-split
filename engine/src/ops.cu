@@ -9,6 +9,7 @@
 #include "util.h"
 #include "q8l.cuh"
 #include "hctail.cuh"
+#include "hctail_t1.cuh"
 
 #include <cfloat>
 #include <vector>
@@ -1538,7 +1539,7 @@ template <int TD, int R>
 __global__ void __launch_bounds__(SGW * 32) k_moe_down_s(const uint8_t* __restrict__ Wd, size_t rb, int M,
                                                        const float* __restrict__ h, const int* __restrict__ ids,
                                                        const float* __restrict__ w, float* __restrict__ y, int nunits,
-                                                       int ntiles) {
+                                                       int ntiles, int accum) {
     constexpr int RB = 2 * sb_bytes<TD>();
     constexpr int VEC = RB / 16;
     constexpr int VN = R * VEC;
@@ -1606,7 +1607,10 @@ __global__ void __launch_bounds__(SGW * 32) k_moe_down_s(const uint8_t* __restri
         }
         if (lane == 0) {
 #pragma unroll
-            for (int r = 0; r < R; ++r) y[(size_t)t * M + r0 + r] = acc[r];
+            for (int r = 0; r < R; ++r) {
+                const size_t off = (size_t)t * M + r0 + r;
+                if (accum) y[off] += acc[r]; else y[off] = acc[r];
+            }
         }
         if (unit + stride >= nunits) break;
         unit += stride;
@@ -2374,6 +2378,89 @@ __global__ void __launch_bounds__(128) k_q8l_shared_down(const uint8_t* __restri
     }
 }
 
+// One extra block runs the exact router_topk for each token concurrently with the 128 shared-down
+// blocks (M rows, R=2, 8 warps). shared_down writes the shared contribution into moe; moe_down then
+// accumulates the expert sum on top (same fp32 addition per element, commuted).
+__global__ void __launch_bounds__(256) k_router_topk_shared_down(
+    const float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ w,
+    const uint8_t* __restrict__ Wd, size_t rb, int M, const float* __restrict__ h,
+    const float* __restrict__ sg, float* __restrict__ moe, int n_expert, int n_used, int nb) {
+    __shared__ float red[8];
+    __shared__ float cp[64];
+    __shared__ int ce[64];
+    __shared__ float selw[8];
+    const int t = blockIdx.y;
+    if (blockIdx.x < nb) {
+        const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
+        const int i0 = (blockIdx.x * 8 + wi) * 2;
+        if (i0 >= M) return;
+        const float* ht = h + (size_t)t * 512;
+        Q8Lw ww[2];
+        q8l_load(Wd + (size_t)min(i0, M - 1) * rb, 0, lane, ww[0]);
+        q8l_load(Wd + (size_t)min(i0 + 1, M - 1) * rb, 0, lane, ww[1]);
+        float xv[16];
+        q8l_x(ht, 0, lane, false, xv);
+        float a0 = q8l_dot(ww[0], xv), a1 = q8l_dot(ww[1], xv);
+        a0 = warp_sum(a0);
+        a1 = warp_sum(a1);
+        const float gate = sigm(sg[t]);
+        if (lane == 0) {
+            if (i0 < M) moe[(size_t)t * M + i0] = a0 * gate;
+            if (i0 + 1 < M) moe[(size_t)t * M + i0 + 1] = a1 * gate;
+        }
+        return;
+    }
+    const int e = threadIdx.x, lane = e & 31, wp = e >> 5;
+    const float x = logits[(size_t)t * n_expert + e];
+    float mx = warp_max(x);
+    if (lane == 0) red[wp] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    const float ex = expf(x - mx);
+    float s = warp_sum(ex);
+    if (lane == 0) red[wp] = s;
+    __syncthreads();
+    s = red[0];
+    for (int i = 1; i < 8; ++i) s += red[i];
+    const float pe = ex * (1.0f / s);
+    int lr = 0;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float q = __shfl_sync(0xffffffffu, pe, j);
+        lr += (q > pe) || (q == pe && j < lane);
+    }
+    if (lr < 8) {
+        cp[wp * 8 + lr] = pe;
+        ce[wp * 8 + lr] = e;
+    }
+    __syncthreads();
+    if (e < 64) {
+        const float v = cp[e];
+        const int ie = ce[e];
+        int rank = 0;
+#pragma unroll 16
+        for (int j = 0; j < 64; ++j) {
+            const float q = cp[j];
+            const int iq = ce[j];
+            rank += (q > v) || (q == v && iq < ie);
+        }
+        if (rank < n_used) {
+            selw[rank] = v;
+            ids[t * n_used + rank] = ie;
+        }
+    }
+    __syncthreads();
+    if (e < n_used) {
+        float sum = 0.f;
+        for (int k = 0; k < n_used; ++k) sum += selw[k];
+        sum = fmaxf(sum, 6.103515625e-5f);
+        w[t * n_used + e] = selw[e] / sum;
+    }
+}
+
+
 template <int TS>
 void launch_shared(const DW& g, const DW& u, const DW& d, const float* wsg, const float* x, float* h, float* sg,
                    float* moe, int T, cudaStream_t st) {
@@ -2633,7 +2720,7 @@ void launch_gate_up_u(const DW& g, const DW& u, const float* x, const int* ids, 
 }
 template <int TD>
 void launch_down(const DW& d, const float* h, const int* ids, const float* w, float* y, int T, int n_used,
-                 cudaStream_t st) {
+                 cudaStream_t st, bool accum) {
     if (d.K != 512 || d.row_bytes % 4 || n_used != 8) throw std::runtime_error("moe: down experts: K = 512, top-8");
     if constexpr (xd_type<TD>()) {
         static const int xd = env_int("SOLO_XD", 1);
@@ -2651,25 +2738,26 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
                 const int units = (int)d.M * T;
                 const int blocks = std::min(bcap, (units + SGW - 1) / SGW);
                 k_moe_down_s<TD, 1><<<blocks, SGW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, units,
-                                                                 (int)d.M);
+                                                                 (int)d.M, accum);
                 return;
             }
             if (rsel == 2 && d.M % 2 == 0) {
                 const int ntiles = (int)d.M / 2, units = ntiles * T;
                 const int blocks = std::min(bcap, (units + SGW - 1) / SGW);
                 k_moe_down_s<TD, 2><<<blocks, SGW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, units,
-                                                                 ntiles);
+                                                                 ntiles, accum);
                 return;
             }
             if (rsel == 4 && d.M % 4 == 0) {
                 const int ntiles = (int)d.M / 4, units = ntiles * T;
                 const int blocks = std::min(bcap, (units + SGW - 1) / SGW);
                 k_moe_down_s<TD, 4><<<blocks, SGW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, units,
-                                                                 ntiles);
+                                                                 ntiles, accum);
                 return;
             }
         }
     }
+    if (accum) throw std::runtime_error("moe_down: accumulate unsupported for this layout");
     const int nunits = (int)d.M * T;
     const int blocks = std::min(MOE_BLOCKS, (nunits + SGW - 1) / SGW);
     k_moe_down<TD><<<blocks, SGW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, nunits);
@@ -2908,7 +2996,8 @@ void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float
     SOLO_QTYPE_SWITCH(g.type, launch_gate_up_u, g, u, x, ids, h, T, n_used, st);
 }
 void moe_down(const DW& d, const float* h, const int* ids, const float* w, float* y, int T, int n_used,
-              cudaStream_t st) {
+              cudaStream_t st, bool accum) {
+    if (accum && d.type != T_Q4_K) throw std::runtime_error("moe_down: accumulate only for Q4_K");
     switch (d.type) {
         case T_2XXL: return launch_xf_dn<T_2XXL>(d, h, ids, w, y, T, n_used, st);
         case T_2XSL: return launch_xf_dn<T_2XSL>(d, h, ids, w, y, T, n_used, st);
@@ -2931,7 +3020,7 @@ void moe_down(const DW& d, const float* h, const int* ids, const float* w, float
         CK(cudaGetLastError());
         return;
     }
-    SOLO_QTYPE_SWITCH(d.type, launch_down, d, h, ids, w, y, T, n_used, st);
+    SOLO_QTYPE_SWITCH(d.type, launch_down, d, h, ids, w, y, T, n_used, st, accum);
 }
 
 // IQ3_S expert matrix (nrows rows of K) -> I3L in place, in slabs through a scratch copy; every value of every row
@@ -3105,6 +3194,15 @@ void shared_down_q8l(const DW& d, const float* h, const float* sg, float* moe, i
         k_q8l_shared_down<1, 4><<<dim3((unsigned)((d.M + 15) / 16), (unsigned)T), 128, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, sg, moe);
 }
 
+void router_topk_shared_down(const float* logits, int* ids, float* w, const DW& d, const float* h, const float* sg,
+                             float* moe, int T, int n_expert, int n_used, cudaStream_t st) {
+    if (d.type != T_Q8L || d.K != 512) throw std::runtime_error("router_topk_shared_down: Q8L K=512 expected");
+    const int nb = ((int)d.M + 15) / 16;
+    k_router_topk_shared_down<<<dim3((unsigned)(nb + 1), (unsigned)T), 256, 0, st>>>(
+        logits, ids, w, d.d, d.row_bytes, (int)d.M, h, sg, moe, n_expert, n_used, nb);
+}
+
+
 void shared_ffn(const DW& g, const DW& u, const DW& d, const float* wsg, const float* x, float* h, float* sg,
                 float* moe, int T, cudaStream_t st) {
     SOLO_QTYPE_SWITCH(g.type, launch_shared, g, u, d, wsg, x, h, sg, moe, T, st);
@@ -3140,10 +3238,10 @@ namespace solo {
 #define g_hct_part (scratch().hct_part)
 #define g_hct_bar (scratch().hct_bar)
 #define g_hct_nsm (scratch().hct_nsm)
-size_t hc_tail_vram() { return gpu_round((size_t)hct::P * 8 * 260 * 4) + gpu_round(8); }
+size_t hc_tail_vram() { return gpu_round(((size_t)hct::P * 8 * 260 + 4) * 4) + gpu_round(8); }
 void hc_tail_init() {
     if (g_hct_part) return;
-    g_hct_part = (float*)gpu_alloc((size_t)hct::P * 8 * 260 * 4, "hc scratch");
+    g_hct_part = (float*)gpu_alloc(((size_t)hct::P * 8 * 260 + 4) * 4, "hc scratch");
     g_hct_bar = (unsigned long long*)gpu_alloc(8, "hc scratch");
     CK(cudaMemset(g_hct_bar, 0, 8));
     // the SM count of this model's card, not of card 0
@@ -3163,10 +3261,15 @@ bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const flo
     if (up.type == T_Q8L)
         hc_tail_launch<T_Q8L>(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed,
                               inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
-    else if (up_q6h)
-        hc_tail_launch<hct::T_Q6H>(di.d, di.row_bytes, up_q6h, HC_Q6H_PAIR_BYTES, res, out, inject_in, nw, xn,
-                                   S.hct_part, mixed, inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
-    else
+    else if (up_q6h) {
+        if (T == 1 && mode != 0 && di.M == 260 && S.hct_nsm == 56)
+            hct_t1::k_hc_tail_t1<<<S.hct_nsm, hct::NTHR, 0, st>>>(
+                di.d, di.row_bytes, up_q6h, HC_Q6H_PAIR_BYTES, res, out, inject_in, nw, xn, S.hct_part, mixed,
+                inject_out, mode, (int)di.M, eps, S.hct_part + (size_t)hct::P * 8 * 260, S.hct_bar);
+        else
+            hc_tail_launch<hct::T_Q6H>(di.d, di.row_bytes, up_q6h, HC_Q6H_PAIR_BYTES, res, out, inject_in, nw, xn,
+                                       S.hct_part, mixed, inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
+    } else
         hc_tail_launch<T_Q6_K>(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed,
                                inject_out, mode, (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
     CK(cudaGetLastError());

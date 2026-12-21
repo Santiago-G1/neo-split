@@ -427,7 +427,10 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             const std::string& n = kv.first;
             const GTensor& t = G.need(n);
             const bool cand = ends(n, "_down_inject.weight") || ends(n, ".hc_attn_up.weight") ||
-                              ends(n, ".hc_ffn_up.weight") || ends(n, "_shexp.weight");
+                              ends(n, ".hc_ffn_up.weight") || ends(n, "_shexp.weight") ||
+                              ends(n, ".ssm_out.weight") || ends(n, ".attn_q.weight") ||
+                              ends(n, ".attn_output.weight") || ends(n, ".attn_k.weight") ||
+                              ends(n, ".attn_v.weight");
             if (!cand || t.type != T_Q8_0 || t.ne[0] % 256 || t.ne[2] != 1) continue;
             ls_t[n] = ls_repack(t.type, (uint8_t*)kv.second, t.ne[0], t.ne[1], im->st);
             nb += t.nbytes;
@@ -1995,11 +1998,17 @@ void Model::ffn_layer(const Layer& L, int T) {
     cudaStream_t st = I.st;
     const int E = hp.n_embd;
     const bool srf = T < g_gemm_min && g_fused_shared && shared_router_fusable(L.gate_sh, L.up_sh, L.down_sh, L.router);
+    const bool fast_srf = srf && T == 1 && hp.n_used == 8 && L.gate_e.type == T_IQ4_XS &&
+                          L.up_e.type == T_IQ4_XS && L.down_e.type == T_Q4_K && L.down_e.K == 512 &&
+                          L.down_e.row_bytes == 288 && env_int("SOLO_FUSED_TOPK_SHD", 1);
     if (srf)
         shared_gu_router(L.gate_sh, L.up_sh, L.sh_gate, L.router, I.mixed, I.sh_h, I.sg, I.rlog, T, st);
     else
         mm(L.router, I.mixed, I.rlog, T, hp.n_expert, st);
-    router_topk(I.rlog, I.eid, I.ew, T, hp.n_expert, hp.n_used, st);
+    if (fast_srf)
+        router_topk_shared_down(I.rlog, I.eid, I.ew, L.down_sh, I.sh_h, I.sg, I.moe, T, hp.n_expert, hp.n_used, st);
+    else
+        router_topk(I.rlog, I.eid, I.ew, T, hp.n_expert, hp.n_used, st);
     MARK("router");
     static const char* dump_eid = getenv("SOLO_DUMP_EIDS");  // test: append each prompt chunk's expert ids to a file
     if (dump_eid && T >= g_gemm_min) {
@@ -2049,11 +2058,11 @@ void Model::ffn_layer(const Layer& L, int T) {
     } else {
         const int NU = hp.n_used;
         moe_gate_up(L.gate_e, L.up_e, I.mixed, I.eid, I.eh, T, NU, st);
-        moe_down(L.down_e, I.eh, I.eid, I.ew, I.moe, T, NU, st);
+        moe_down(L.down_e, I.eh, I.eid, I.ew, I.moe, T, NU, st, fast_srf);
     }
     MARK("experts");
     if (srf) {
-        shared_down_q8l(L.down_sh, I.sh_h, I.sg, I.moe, T, st);
+        if (!fast_srf) shared_down_q8l(L.down_sh, I.sh_h, I.sg, I.moe, T, st);
         return;
     }
     if (T < g_gemm_min && g_fused_shared) {

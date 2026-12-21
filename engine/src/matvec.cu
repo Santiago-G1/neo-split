@@ -685,7 +685,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             const int nch = (int)(W.K / 512);
             const int CPP = nch % 2 == 0 ? 2 : 1;
             const int P = nch / CPP;
-            const int R = nr >= 256 ? 2 : 1;
+            const int R = (nr >= 1024 && W.K >= 1024) ? 4 : (nr >= 256 ? 2 : 1);
             if (P > 1 && (size_t)P * nr > S.part_n) {
                 if (S.part) gpu_free(S.part);
                 S.part_n = std::max((size_t)1 << 20, (size_t)P * nr);
@@ -701,7 +701,8 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             const unsigned grid = (unsigned)((units + 3) / 4);
             int* cnt = P > 1 && !p_out ? sk_cnt((nr + R - 1) / R) : nullptr;
 #define Q8C(r, c) k_q8l_mv1<r, c><<<grid, 128, 0, st>>>(W.d, W.row_bytes, rr0, (int)nr, x, yy, mode, S.part, P, cnt)
-            if (R == 2) { if (CPP == 2) Q8C(2, 2); else Q8C(2, 1); }
+            if (R == 4) { if (CPP == 2) Q8C(4, 2); else Q8C(4, 1); }
+            else if (R == 2) { if (CPP == 2) Q8C(2, 2); else Q8C(2, 1); }
             else { if (CPP == 2) Q8C(1, 2); else Q8C(1, 1); }
             if (p_out) *p_out = P;
             else if (P > 1 && !cnt)
