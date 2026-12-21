@@ -44,6 +44,28 @@ static inline void hash_event(Hash128& h, uint64_t tag, uint64_t v) {
 }
 
 struct SplitImg { size_t pos, n; };
+static constexpr int kHotB = 8;  // hot B-state snapshots per worker, mapped from free VMM pool pages
+static constexpr int kHotA = 8;  // hot A-state snapshots per worker
+
+struct SplitCtx;
+struct SplitShared {
+    std::unique_ptr<Model> a, b;
+    std::mutex mu;
+    std::shared_ptr<Vision> vis;
+    int slots = 1;
+    SplitCtx* handles[2] = {nullptr, nullptr};
+    // GPU1 state is slow to restore over PCIe Gen2 x4; each slot keeps a small LRU of B snapshot states in free VMM pages.
+    uint8_t* b_stage[2][kHotB] = {};
+    cudaStream_t b_copy[2] = {nullptr, nullptr};
+    cudaEvent_t b_ready[2] = {nullptr, nullptr}, b_done[2] = {nullptr, nullptr};
+    bool b_used[2] = {false, false};
+    int b_hot_slot[2][kHotB] = {{-1,-1,-1,-1,-1,-1,-1,-1}, {-1,-1,-1,-1,-1,-1,-1,-1}};
+    uint8_t* a_stage[2][kHotA] = {};
+    cudaStream_t a_copy[2] = {nullptr, nullptr};
+    cudaEvent_t a_ready[2] = {nullptr, nullptr}, a_done[2] = {nullptr, nullptr};
+    bool a_used[2] = {false, false};
+    int a_hot_slot[2][kHotA] = {{-1,-1,-1,-1,-1,-1,-1,-1}, {-1,-1,-1,-1,-1,-1,-1,-1}};
+};
 
 struct KVChunk { int pos; std::shared_ptr<std::vector<uint8_t>> buf; size_t off = 0, len = 0; };
 struct SnapKV {
@@ -80,7 +102,10 @@ static inline void hash_token(Hash128& h, size_t p, int tok, const std::vector<S
 }
 
 struct SplitCtx {
-    std::unique_ptr<Model> a, b;
+    std::shared_ptr<SplitShared> sh;
+    Model* a = nullptr;
+    Model* b = nullptr;
+    int slot = 0;
     // Lookup drafting (the same proposal the single-card Generator makes): find an earlier occurrence of the
     // last 3 tokens in seq, propose what followed it, verify last + the drafts in one batched forward, and
     // commit only the accepted prefix. Off unless solo_split_draft(1).
@@ -104,6 +129,19 @@ struct SplitCtx {
     size_t snap_max = 0;  // upper bound of published snapshot positions (early-out for kv_before_write)
     std::vector<size_t> snap_pos;
     std::vector<uint8_t*> snap_a, snap_b;
+    std::vector<uint8_t> snap_a_host_ok, snap_b_host_ok;  // host copy current (lazy when a hot stage exists)
+    bool snap_host = false;  // snapshot state in pinned host RAM instead of VRAM
+    bool snap_direct = false;  // multi-slot: host state without GPU staging, synchronous restore
+    uint8_t* snap_host_a = nullptr;
+    uint8_t* snap_host_b = nullptr;
+    uint8_t* snap_stage_a = nullptr;  // one GPU staging slot per stage for async host copies
+    uint8_t* snap_stage_b = nullptr;
+    cudaStream_t snap_copy_a = nullptr, snap_copy_b = nullptr;
+    cudaEvent_t snap_ready_a = nullptr, snap_ready_b = nullptr;
+    cudaEvent_t snap_done_a = nullptr, snap_done_b = nullptr;
+    bool snap_copy_used_a = false, snap_copy_used_b = false;
+    int snap_stage_slot_a = -1, snap_stage_slot_b = -1;  // last slot resident in the GPU staging buffer
+    bool snap_stage_valid_a = false, snap_stage_valid_b = false;
     std::vector<Hash128> snap_h;
     std::vector<uint8_t> snap_img;
     std::vector<uint8_t> snap_periodic;
@@ -182,8 +220,156 @@ struct SplitCtx {
     std::atomic<bool> cancel{false};  // set from the server thread when the client leaves
     float* pbuf[2] = {nullptr, nullptr};  // pinned residual, two chunks in flight
     int hc = 0, batch = 0;
-    std::unique_ptr<Vision> vis;  // the projector of the first stage, opened on first use
 };
+
+static inline void select_ctx_slot(SplitCtx* c) {
+    if (c->sh->slots > 1) {
+        c->a->select_slot(c->slot);
+        c->b->select_slot(c->slot);
+    }
+}
+struct SharedGuard {
+    std::unique_lock<std::mutex> lk;
+    SplitCtx* c;
+    explicit SharedGuard(SplitCtx* ctx) : lk(ctx->sh->mu), c(ctx) { select_ctx_slot(c); }
+};
+
+static void materialize_stage_host(SplitCtx* c, int h, int r, bool stage_a) {
+    SplitShared& sh = *c->sh;
+    SplitCtx* oh = sh.handles[h];
+    if (!oh) return;
+    const int slot = stage_a ? sh.a_hot_slot[h][r] : sh.b_hot_slot[h][r];
+    if (slot < 0 || slot >= oh->snap_n) return;
+    if (oh->snap_pos[slot] == (size_t)-1) return;
+    uint8_t& ok = stage_a ? oh->snap_a_host_ok[slot] : oh->snap_b_host_ok[slot];
+    if (ok) return;
+    uint8_t* stage = stage_a ? sh.a_stage[h][r] : sh.b_stage[h][r];
+    if (!stage) return;
+    Model* m = stage_a ? c->a : c->b;
+    m->activate();
+    m->sync_state_stream();
+    uint8_t* dst = (stage_a ? oh->snap_a : oh->snap_b)[slot];
+    cudaStream_t st = stage_a ? sh.a_copy[h] : sh.b_copy[h];
+    CK(cudaMemcpyAsync(dst, stage, m->state_bytes(), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    ok = 1;
+}
+
+static void release_b_stage(SplitCtx* c, int h, int r, bool keep_host = true) {
+    if (h < 0 || h > 1 || r < 0 || r >= kHotB) return;
+    SplitShared& sh = *c->sh;
+    if (!sh.b_stage[h][r]) {
+        sh.b_hot_slot[h][r] = -1;
+        return;
+    }
+    if (keep_host) materialize_stage_host(c, h, r, false);
+    if (sh.b_copy[h]) cudaStreamSynchronize(sh.b_copy[h]);
+    c->b->vmm_stage_release(h * kHotB + r);
+    sh.b_stage[h][r] = nullptr;
+    sh.b_used[h] = false;
+    sh.b_hot_slot[h][r] = -1;
+}
+
+static void release_a_stage(SplitCtx* c, int h, int r, bool keep_host = true) {
+    if (h < 0 || h > 1 || r < 0 || r >= kHotA) return;
+    SplitShared& sh = *c->sh;
+    if (!sh.a_stage[h][r]) {
+        sh.a_hot_slot[h][r] = -1;
+        return;
+    }
+    if (keep_host) materialize_stage_host(c, h, r, true);
+    if (sh.a_copy[h]) cudaStreamSynchronize(sh.a_copy[h]);
+    c->a->vmm_stage_release(16 + h * kHotA + r);
+    sh.a_stage[h][r] = nullptr;
+    sh.a_used[h] = false;
+    sh.a_hot_slot[h][r] = -1;
+}
+
+static void drop_snapshot_slot(SplitCtx* h, int i) {
+    for (int r = 0; r < kHotB; ++r)
+        if (h->sh->b_hot_slot[h->slot][r] == i) release_b_stage(h, h->slot, r, false);
+    for (int r = 0; r < kHotA; ++r)
+        if (h->sh->a_hot_slot[h->slot][r] == i) release_a_stage(h, h->slot, r, false);
+    if (i < (int)h->snap_a_host_ok.size()) h->snap_a_host_ok[i] = 0;
+    if (i < (int)h->snap_b_host_ok.size()) h->snap_b_host_ok[i] = 0;
+    h->snap_pos[i] = (size_t)-1;
+    h->snap_h[i] = Hash128{0, 0};
+    h->snap_img[i] = 0;
+    h->snap_periodic[i] = 0;
+    h->snap_ts[i] = 0;
+    if (h->snap_kv && h->kv_ok) {
+        h->kv_a[i].drop();
+        h->kv_b[i].drop();
+        h->kv_ok[i].store(0, std::memory_order_relaxed);
+    }
+}
+static int keep_len_for_slot(SplitCtx* h) {
+    int keep = h->pos;
+    if (h->snap_kv && h->snap_n > 0 && h->kv_ok)
+        for (int i = 0; i < h->snap_n; ++i)
+            if (h->snap_pos[i] != (size_t)-1 && h->kv_ok[i].load(std::memory_order_relaxed))
+                keep = std::max(keep, (int)h->snap_pos[i]);
+    return keep;
+}
+static bool pool_exhausted(const std::exception& e) {
+    return std::strstr(e.what(), "unified KV pool exhausted") != nullptr;
+}
+static void ensure_shared_kv(SplitCtx* c, size_t target) {
+    target = std::min(target, (size_t)c->a->opt.max_ctx);
+    auto ensure = [&]() {
+        c->a->ensure_kv(c->slot, target);
+        c->b->ensure_kv(c->slot, target);
+    };
+    try { ensure(); return; } catch (const std::exception& e) { if (!pool_exhausted(e)) throw; }
+    for (;;) {  // release the oldest hot A/B stage first; snapshots keep their host state
+        int bh = -1, br = -1, kind = -1; uint64_t bt = ~0ull;
+        for (int h = 0; h < c->sh->slots; ++h) {
+            for (int r = 0; r < kHotB; ++r) {
+                if (!c->sh->b_stage[h][r]) continue;
+                const int hs = c->sh->b_hot_slot[h][r];
+                const uint64_t ts = (hs >= 0 && c->sh->handles[h] && hs < c->sh->handles[h]->snap_n)
+                                        ? c->sh->handles[h]->snap_ts[hs] : 0;
+                if (ts < bt) { bt = ts; bh = h; br = r; kind = 0; }
+            }
+            for (int r = 0; r < kHotA; ++r) {
+                if (!c->sh->a_stage[h][r]) continue;
+                const int hs = c->sh->a_hot_slot[h][r];
+                const uint64_t ts = (hs >= 0 && c->sh->handles[h] && hs < c->sh->handles[h]->snap_n)
+                                        ? c->sh->handles[h]->snap_ts[hs] : 0;
+                if (ts < bt) { bt = ts; bh = h; br = r; kind = 1; }
+            }
+        }
+        if (bh < 0) break;
+        if (kind == 0) release_b_stage(c, bh, br); else release_a_stage(c, bh, br);
+        try { ensure(); return; } catch (const std::exception& e) { if (!pool_exhausted(e)) throw; }
+    }
+    for (;;) {
+        SplitCtx* victim = nullptr; int vi = -1; uint64_t vts = ~0ull;
+        for (int h = 0; h < c->sh->slots; ++h) {
+            SplitCtx* o = c->sh->handles[h];
+            if (!o) continue;
+            for (int i = 0; i < o->snap_n; ++i)
+                if (o->snap_pos[i] != (size_t)-1 && o->snap_ts[i] < vts) {
+                    vts = o->snap_ts[i]; victim = o; vi = i;
+                }
+        }
+        if (!victim) break;
+        drop_snapshot_slot(victim, vi);
+        size_t mx = 0;
+        for (int i = 0; i < victim->snap_n; ++i)
+            if (victim->snap_pos[i] != (size_t)-1) mx = std::max(mx, victim->snap_pos[i]);
+        victim->snap_max = mx;
+        for (int h = 0; h < c->sh->slots; ++h) {
+            SplitCtx* o = c->sh->handles[h];
+            if (!o) continue;
+            const int keep = keep_len_for_slot(o);
+            o->a->trim_kv(o->slot, (size_t)keep);
+            o->b->trim_kv(o->slot, (size_t)keep);
+        }
+        try { ensure(); return; } catch (const std::exception& e) { if (!pool_exhausted(e)) throw; }
+    }
+    ensure();
+}
 
 static void kv_mark_dead(SplitCtx* c, bool stage_a, int slot) {
     ++c->snap_evictions;
@@ -244,7 +430,7 @@ static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int prot
 static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1) {
     if (!c->snap_kv || c->snap_n <= 0 || n <= 0 || pos0 < 0) return;
     if (c->snap_max <= (size_t)pos0) return;  // no live snapshot needs rows from pos0 on
-    Model* m = stage_a ? c->a.get() : c->b.get();
+    Model* m = stage_a ? c->a : c->b;
     auto& kvs = stage_a ? c->kv_a : c->kv_b;
     const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
     if (!rb) return;
@@ -347,7 +533,7 @@ static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int
 
 static void kv_restore_impl(SplitCtx* c, bool stage_a, int slot) {
     if (!c->snap_kv) return;
-    Model* m = stage_a ? c->a.get() : c->b.get();
+    Model* m = stage_a ? c->a : c->b;
     auto& kv = (stage_a ? c->kv_a : c->kv_b)[slot];
     const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
     if (!rb) return;
@@ -413,6 +599,105 @@ static void kv_prune_dead(SplitCtx* c) {
         }
 }
 
+static void snap_save(SplitCtx* c, bool stage_a, int slot) {
+    Model* m = stage_a ? c->a : c->b;
+    uint8_t* dst = (stage_a ? c->snap_a : c->snap_b)[slot];
+    m->activate();
+    if (c->snap_direct) {
+        const int h = c->slot;
+        SplitShared& sh = *c->sh;
+        const int K = stage_a ? kHotA : kHotB;
+        int r = -1;
+        if (stage_a) {
+            for (int j = 0; j < K; ++j) if (sh.a_hot_slot[h][j] == slot) { r = j; break; }
+            if (r < 0) for (int j = 0; j < K; ++j) if (sh.a_hot_slot[h][j] < 0) { r = j; break; }
+            if (r < 0) {
+                uint64_t old_ts = ~0ull;
+                for (int j = 0; j < K; ++j) {
+                    const int hs = sh.a_hot_slot[h][j];
+                    const uint64_t ts = (hs >= 0 && hs < c->snap_n) ? c->snap_ts[hs] : 0;
+                    if (ts < old_ts) { old_ts = ts; r = j; }
+                }
+            }
+            if (r < 0) r = 0;
+            if (!sh.a_stage[h][r])
+                sh.a_stage[h][r] = (uint8_t*)m->vmm_stage_map(16 + h * kHotA + r, m->state_bytes());
+            if (sh.a_stage[h][r]) {
+                const int old = sh.a_hot_slot[h][r];
+                if (old >= 0 && old != slot) materialize_stage_host(c, h, r, true);
+                m->save_state_dev(sh.a_stage[h][r]);
+                sh.a_hot_slot[h][r] = slot;
+                if (slot < (int)c->snap_a_host_ok.size()) c->snap_a_host_ok[slot] = 0;
+                return;
+            }
+        } else {
+            for (int j = 0; j < K; ++j) if (sh.b_hot_slot[h][j] == slot) { r = j; break; }
+            if (r < 0) for (int j = 0; j < K; ++j) if (sh.b_hot_slot[h][j] < 0) { r = j; break; }
+            if (r < 0) {
+                uint64_t old_ts = ~0ull;
+                for (int j = 0; j < K; ++j) {
+                    const int hs = sh.b_hot_slot[h][j];
+                    const uint64_t ts = (hs >= 0 && hs < c->snap_n) ? c->snap_ts[hs] : 0;
+                    if (ts < old_ts) { old_ts = ts; r = j; }
+                }
+            }
+            if (r < 0) r = 0;
+            if (!sh.b_stage[h][r])
+                sh.b_stage[h][r] = (uint8_t*)m->vmm_stage_map(h * kHotB + r, m->state_bytes());
+            if (sh.b_stage[h][r]) {
+                const int old = sh.b_hot_slot[h][r];
+                if (old >= 0 && old != slot) materialize_stage_host(c, h, r, false);
+                m->save_state_dev(sh.b_stage[h][r]);
+                sh.b_hot_slot[h][r] = slot;
+                if (slot < (int)c->snap_b_host_ok.size()) c->snap_b_host_ok[slot] = 0;
+                return;
+            }
+        }
+        m->save_state(dst);
+        if (stage_a) { if (slot < (int)c->snap_a_host_ok.size()) c->snap_a_host_ok[slot] = 1; }
+        else { if (slot < (int)c->snap_b_host_ok.size()) c->snap_b_host_ok[slot] = 1; }
+        return;
+    }
+    if (!c->snap_host) {
+        m->save_state_dev(dst);
+        return;
+    }
+    uint8_t* stage = stage_a ? c->snap_stage_a : c->snap_stage_b;
+    cudaStream_t cs = stage_a ? c->snap_copy_a : c->snap_copy_b;
+    cudaEvent_t rdy = stage_a ? c->snap_ready_a : c->snap_ready_b;
+    cudaEvent_t done = stage_a ? c->snap_done_a : c->snap_done_b;
+    bool& used = stage_a ? c->snap_copy_used_a : c->snap_copy_used_b;
+    if (used) m->wait_copy_done(done);
+    m->save_state_async_host(dst, stage, cs, rdy, done);
+    used = true;
+    if (stage_a) {
+        c->snap_stage_slot_a = slot;
+        c->snap_stage_valid_a = true;
+    } else {
+        c->snap_stage_slot_b = slot;
+        c->snap_stage_valid_b = true;
+    }
+}
+
+static void snap_sync_copy(SplitCtx* c, bool stage_a) {
+    if (!c->snap_host || c->snap_direct) return;
+    if (stage_a) {
+        c->a->activate();
+        CK(cudaStreamSynchronize(c->snap_copy_a));
+    } else {
+        c->b->activate();
+        CK(cudaStreamSynchronize(c->snap_copy_b));
+    }
+}
+
+static void snap_restore_state(SplitCtx* c, bool stage_a, int slot) {
+    Model* m = stage_a ? c->a : c->b;
+    uint8_t* src = (stage_a ? c->snap_a : c->snap_b)[slot];
+    m->activate();
+    if (c->snap_host) m->load_state_async(src);  // caller synchronizes (A/B overlap in multi-slot)
+    else m->load_state_dev(src);
+}
+
 extern "C" {
 
 void* solo_split_open(const char* path, int ctx, int batch, int split) {
@@ -426,6 +711,11 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
             c->snap_time = env_int("SOLO_SNAP_TIME", 0) != 0;
             if (c->snap_debug) fprintf(stderr, "solo_split: snap debug on\n");
         }
+        int nslots = env_int("SOLO_SPLIT_SLOTS", 1);
+        if (nslots < 1) nslots = 1;
+        if (nslots > 2) throw std::runtime_error("SOLO_SPLIT_SLOTS supports 1 or 2 sequences");
+        auto sh = std::make_shared<SplitShared>();
+        sh->slots = nslots;
         ModelOptions oa;
         oa.device = 0;
         oa.max_ctx = ctx;
@@ -433,15 +723,29 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
         oa.layer_begin = 0;
         oa.layer_end = split;
         oa.logit_rows = 16;
+        oa.slots = nslots;
         ModelOptions ob = oa;
         ob.device = 1;
         ob.layer_begin = split;
         ob.layer_end = -1;
         ob.load_mtp = getenv("SOLO_SPLIT_MTP") && atoi(getenv("SOLO_SPLIT_MTP")) != 0;
-        c->a.reset(new Model(path, oa));
-        c->b.reset(new Model(path, ob));
+        {
+            const int mb0 = std::max(0, env_int("SOLO_VRAM_RESERVE_MB0", env_int("SOLO_VISION_RESERVE_MB", 0)));
+            const int mb1 = std::max(0, env_int("SOLO_VRAM_RESERVE_MB1", 0));
+            oa.reserve_extra = (size_t)mb0 << 20;
+            ob.reserve_extra = (size_t)mb1 << 20;
+        }
+        sh->a.reset(new Model(path, oa));
+        sh->b.reset(new Model(path, ob));
+        c->sh = sh;
+        c->slot = 0;
+        c->a = sh->a.get();
+        c->b = sh->b.get();
+        sh->handles[0] = c.get();
         c->a->activate();
         c->b->activate();
+        if (sh->slots > 1)
+            fprintf(stderr, "solo_split: %d sequence slots, shared weights/scratch, dynamic unified K/V pool\n", sh->slots);
         c->mtp = c->b->opt.load_mtp;
         c->hc = c->b->hp.hc * c->b->hp.n_embd;
         {  // pipeline on by default: measured +6.9% decode over the batch lookup, tokens bit-identical
@@ -457,7 +761,8 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
         {  // prompt snapshots for prefix reuse after a divergent prompt (SOLO_SPLIT_SNAP=0 disables)
             const char* se = getenv("SOLO_SPLIT_SNAP");
             const char* sn = getenv("SOLO_SPLIT_SNAP_N");
-            int slots = sn ? atoi(sn) : 32;  // llama.cpp keeps 32 checkpoints per slot; same here
+            c->snap_direct = c->sh->slots > 1;
+            int slots = sn ? atoi(sn) : (c->snap_direct ? 8 : 32);  // multi-slot: fewer end snapshots, host state only
             if (slots > 64) slots = 64;
             c->snap_n = (!se || atoi(se) != 0) && !c->mtp && slots > 0 ? slots : 0;
             if (c->snap_n > 0) {
@@ -465,20 +770,66 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
                 c->snap_pos.assign(c->snap_n, (size_t)-1);
                 c->snap_a.assign(c->snap_n, nullptr);
                 c->snap_b.assign(c->snap_n, nullptr);
+                c->snap_a_host_ok.assign(c->snap_n, 0);
+                c->snap_b_host_ok.assign(c->snap_n, 0);
                 c->snap_h.assign(c->snap_n, Hash128{0, 0});
                 c->snap_img.assign(c->snap_n, 0);
                 c->snap_periodic.assign(c->snap_n, 0);
                 c->snap_ts.assign(c->snap_n, 0);
                 {
-                    const int per = env_int("SOLO_SPLIT_SNAP_PERIOD_SLOTS", c->snap_n / 4);
+                    const int per = env_int("SOLO_SPLIT_SNAP_PERIOD_SLOTS", c->snap_direct ? 0 : c->snap_n / 4);
                     c->snap_period_n = std::max(0, std::min(per, c->snap_n - 1));
                 }
-                c->a->activate();
-                for (int i = 0; i < c->snap_n; ++i) CK(cudaMalloc(&c->snap_a[i], za));
-                c->b->activate();
-                for (int i = 0; i < c->snap_n; ++i) CK(cudaMalloc(&c->snap_b[i], zb));
-                fprintf(stderr, "solo_split: %d prompt snapshots (%d periodic + %d end), A %.1f MB + B %.1f MB each\n",
-                        c->snap_n, c->snap_period_n, c->snap_n - c->snap_period_n, za / 1e6, zb / 1e6);
+                const bool want_host = c->snap_direct || env_int("SOLO_SPLIT_SNAP_HOST", 1) != 0;
+                if (want_host) {
+                    const size_t need_host = (za + zb) * (size_t)c->snap_n;
+                    const size_t avail = mem_available();
+                    cudaError_t e1 = cudaErrorMemoryAllocation, e2 = cudaSuccess;
+                    if (!avail || avail > need_host + ((size_t)1 << 30)) {
+                        e1 = cudaMallocHost(&c->snap_host_a, za * (size_t)c->snap_n);
+                        if (e1 == cudaSuccess)
+                            e2 = cudaMallocHost(&c->snap_host_b, zb * (size_t)c->snap_n);
+                        if (e1 == cudaSuccess && e2 == cudaSuccess) {
+                            c->snap_host = true;
+                            for (int i = 0; i < c->snap_n; ++i) {
+                                c->snap_a[i] = c->snap_host_a + (size_t)i * za;
+                                c->snap_b[i] = c->snap_host_b + (size_t)i * zb;
+                            }
+                            if (!c->snap_direct) {
+                                c->a->activate();
+                                CK(cudaMalloc(&c->snap_stage_a, za));
+                                CK(cudaStreamCreateWithFlags(&c->snap_copy_a, cudaStreamNonBlocking));
+                                CK(cudaEventCreateWithFlags(&c->snap_ready_a, cudaEventDisableTiming));
+                                CK(cudaEventCreateWithFlags(&c->snap_done_a, cudaEventDisableTiming));
+                                c->b->activate();
+                                CK(cudaMalloc(&c->snap_stage_b, zb));
+                                CK(cudaStreamCreateWithFlags(&c->snap_copy_b, cudaStreamNonBlocking));
+                                CK(cudaEventCreateWithFlags(&c->snap_ready_b, cudaEventDisableTiming));
+                                CK(cudaEventCreateWithFlags(&c->snap_done_b, cudaEventDisableTiming));
+                            }
+                        } else {
+                            if (e1 == cudaSuccess) cudaFreeHost(c->snap_host_a);
+                            c->snap_host_a = c->snap_host_b = nullptr;
+                            (void)cudaGetLastError();
+                            fprintf(stderr, "solo_split: host snapshot allocation failed (%s), falling back to VRAM\n",
+                                    cudaGetErrorString(e1 == cudaSuccess ? e2 : e1));
+                        }
+                    } else {
+                        fprintf(stderr, "solo_split: host RAM too low (%.0f MiB available, need %.0f MiB), %s\n",
+                                avail / 1048576.0, need_host / 1048576.0,
+                                c->snap_direct ? "disabling multi-slot snapshots" : "falling back to VRAM snapshots");
+                    }
+                }
+                if (c->snap_direct && !c->snap_host) c->snap_n = 0;
+                if (!c->snap_host && !c->snap_direct) {
+                    c->a->activate();
+                    for (int i = 0; i < c->snap_n; ++i) CK(cudaMalloc(&c->snap_a[i], za));
+                    c->b->activate();
+                    for (int i = 0; i < c->snap_n; ++i) CK(cudaMalloc(&c->snap_b[i], zb));
+                }
+                fprintf(stderr, "solo_split: %d prompt snapshots (%d periodic + %d end), A %.1f MB + B %.1f MB each, state in %s\n",
+                        c->snap_n, c->snap_period_n, c->snap_n - c->snap_period_n, za / 1e6, zb / 1e6,
+                        c->snap_direct ? "pinned host RAM (direct)" : (c->snap_host ? "pinned host RAM" : "VRAM"));
             }
         }
         if (c->snap_n > 0) {
@@ -493,6 +844,7 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
                 c->kv_token_a = c->a->kv_token_bytes();
                 c->kv_token_b = c->b->kv_token_bytes();
                 int mb = env_int("SOLO_SNAP_KV_MB", 512);
+                if (c->sh->slots > 1) mb = std::max(64, mb / (c->sh->slots * 2));
                 if (mb < 1) mb = 1;
                 c->kv_budget = (size_t)mb << 20;
                 c->kv_a.resize(c->snap_n);
@@ -506,9 +858,124 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
         c->batch = c->b->opt.max_batch;
         CK(cudaMallocHost(&c->pbuf[0], (size_t)c->batch * c->hc * 4));
         CK(cudaMallocHost(&c->pbuf[1], (size_t)c->batch * c->hc * 4));
+        if (c->sh->slots > 1) {
+            c->a->activate();
+            for (int i = 0; i < 2; ++i) {
+                CK(cudaStreamCreateWithFlags(&c->sh->a_copy[i], cudaStreamNonBlocking));
+                CK(cudaEventCreateWithFlags(&c->sh->a_ready[i], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&c->sh->a_done[i], cudaEventDisableTiming));
+            }
+            c->b->activate();
+            for (int i = 0; i < 2; ++i) {
+                CK(cudaStreamCreateWithFlags(&c->sh->b_copy[i], cudaStreamNonBlocking));
+                CK(cudaEventCreateWithFlags(&c->sh->b_ready[i], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&c->sh->b_done[i], cudaEventDisableTiming));
+            }
+        }
         return c.release();
     } catch (const std::exception& e) {
         fprintf(stderr, "solo_split_open: %s\n", e.what());
+        return nullptr;
+    }
+}
+
+void* solo_split_open_sibling(void* h, int slot) {
+    try {
+        auto* base = (SplitCtx*)h;
+        if (!base || !base->sh || base->sh->slots < 2 || slot <= 0 || slot >= base->sh->slots)
+            throw std::runtime_error("sibling slot out of range");
+        auto c = std::make_unique<SplitCtx>();
+        c->sh = base->sh;
+        c->slot = slot;
+        c->a = base->a;
+        c->b = base->b;
+        c->sh->handles[slot] = c.get();
+        c->seq_h = {HASH_A0, HASH_B0};
+        {
+            const char* sh = getenv("SOLO_SNAP_HASH");
+            c->snap_hash = !(sh && atoi(sh) == 0);
+            c->snap_debug = env_int("SOLO_SNAP_DEBUG", 0) != 0;
+            c->snap_time = env_int("SOLO_SNAP_TIME", 0) != 0;
+        }
+        c->mtp = base->mtp;
+        c->hc = base->hc;
+        c->batch = base->batch;
+        c->pipe = base->pipe;
+        if (c->pipe) {
+            c->a->activate();
+            CK(cudaMalloc(&c->astate, c->a->state_bytes()));
+            CK(cudaMallocHost(&c->rbuf, (size_t)c->hc * 4));
+        }
+        {  // prompt snapshots for this sibling handle (same host-direct policy as the base in multi-slot mode)
+            const char* se = getenv("SOLO_SPLIT_SNAP");
+            const char* sn = getenv("SOLO_SPLIT_SNAP_N");
+            int snap_slots = sn ? atoi(sn) : 8;
+            if (snap_slots > 64) snap_slots = 64;
+            c->snap_direct = true;
+            c->snap_n = (!se || atoi(se) != 0) && !c->mtp && snap_slots > 0 ? snap_slots : 0;
+            if (c->snap_n > 0) {
+                const size_t za = c->a->state_bytes(), zb = c->b->state_bytes();
+                c->snap_pos.assign(c->snap_n, (size_t)-1);
+                c->snap_a.assign(c->snap_n, nullptr);
+                c->snap_b.assign(c->snap_n, nullptr);
+                c->snap_a_host_ok.assign(c->snap_n, 0);
+                c->snap_b_host_ok.assign(c->snap_n, 0);
+                c->snap_h.assign(c->snap_n, Hash128{0, 0});
+                c->snap_img.assign(c->snap_n, 0);
+                c->snap_periodic.assign(c->snap_n, 0);
+                c->snap_ts.assign(c->snap_n, 0);
+                c->snap_period_n = std::max(0, std::min(env_int("SOLO_SPLIT_SNAP_PERIOD_SLOTS", 0), c->snap_n - 1));
+                const size_t need_host = (za + zb) * (size_t)c->snap_n;
+                const size_t avail = mem_available();
+                cudaError_t e1 = cudaErrorMemoryAllocation, e2 = cudaSuccess;
+                if (!avail || avail > need_host + ((size_t)1 << 30)) {
+                    e1 = cudaMallocHost(&c->snap_host_a, za * (size_t)c->snap_n);
+                    if (e1 == cudaSuccess)
+                        e2 = cudaMallocHost(&c->snap_host_b, zb * (size_t)c->snap_n);
+                    if (e1 == cudaSuccess && e2 == cudaSuccess) {
+                        c->snap_host = true;
+                        for (int i = 0; i < c->snap_n; ++i) {
+                            c->snap_a[i] = c->snap_host_a + (size_t)i * za;
+                            c->snap_b[i] = c->snap_host_b + (size_t)i * zb;
+                        }
+                    } else {
+                        if (e1 == cudaSuccess) cudaFreeHost(c->snap_host_a);
+                        c->snap_host_a = c->snap_host_b = nullptr;
+                        (void)cudaGetLastError();
+                        fprintf(stderr, "solo_split: sibling host snapshot allocation failed (%s), disabling its snapshots\n",
+                                cudaGetErrorString(e1 == cudaSuccess ? e2 : e1));
+                    }
+                } else {
+                    fprintf(stderr, "solo_split: host RAM too low for sibling snapshots (%.0f MiB available, need %.0f MiB), disabling them\n",
+                            avail / 1048576.0, need_host / 1048576.0);
+                }
+                if (!c->snap_host) c->snap_n = 0;
+            }
+            if (c->snap_n > 0) {
+                const bool streaming = c->a->kv_streaming() || c->b->kv_streaming();
+                c->snap_kv = c->snap_hash && !streaming;
+                if (c->snap_kv) {
+                    c->kv_bits = (size_t)c->a->opt.max_ctx;
+                    c->kv_token_a = c->a->kv_token_bytes();
+                    c->kv_token_b = c->b->kv_token_bytes();
+                    int mb = env_int("SOLO_SNAP_KV_MB", 512);
+                    mb = std::max(64, mb / (c->sh->slots * 2));
+                    c->kv_budget = (size_t)mb << 20;
+                    c->kv_a.resize(c->snap_n);
+                    c->kv_b.resize(c->snap_n);
+                    c->kv_ok.reset(new std::atomic<uint8_t>[c->snap_n]);
+                    for (int i = 0; i < c->snap_n; ++i) c->kv_ok[i].store(0, std::memory_order_relaxed);
+                }
+                fprintf(stderr, "solo_split: sibling %d prompt snapshots (%d periodic + %d end), state in %s\n",
+                        c->snap_n, c->snap_period_n, c->snap_n - c->snap_period_n,
+                        c->snap_host ? "pinned host RAM (direct)" : "VRAM");
+            }
+        }
+        CK(cudaMallocHost(&c->pbuf[0], (size_t)c->batch * c->hc * 4));
+        CK(cudaMallocHost(&c->pbuf[1], (size_t)c->batch * c->hc * 4));
+        return c.release();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_split_open_sibling: %s\n", e.what());
         return nullptr;
     }
 }
@@ -521,6 +988,7 @@ void solo_split_request(void* h, const int* stop, int n_stop, int budget) {
 
 int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, float top_p, float min_p,
                        unsigned long long seed, int* computed) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     struct SnapTimeReport {
         SplitCtx* c;
@@ -538,6 +1006,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         }
     } snap_time_report(c);
     try {
+        ensure_shared_kv(c, (size_t)n);
         c->sp.temp = temp;
         c->sp.top_k = top_k;
         c->sp.top_p = top_p;
@@ -645,12 +1114,53 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             snap_loaded = true;
             ++c->snap_snapshot_hits;
             if (slot < c->snap_period_n) ++c->snap_periodic_hits;
+            const bool hot_a = c->snap_host && !c->snap_direct && c->snap_stage_valid_a && c->snap_stage_slot_a == slot;
+            const bool hot_b = c->snap_host && !c->snap_direct && c->snap_stage_valid_b && c->snap_stage_slot_b == slot;
+            int hot_a_r = -1;
+            if (c->snap_direct)
+                for (int r = 0; r < kHotA; ++r)
+                    if (c->sh->a_stage[c->slot][r] && c->sh->a_hot_slot[c->slot][r] == slot) { hot_a_r = r; break; }
+            const bool hot_a_multi = hot_a_r >= 0;
+            int hot_b_r = -1;
+            if (c->snap_direct)
+                for (int r = 0; r < kHotB; ++r)
+                    if (c->sh->b_stage[c->slot][r] && c->sh->b_hot_slot[c->slot][r] == slot) { hot_b_r = r; break; }
+            const bool hot_b_multi = hot_b_r >= 0;
+            if (c->snap_host && !c->snap_direct) {
+                if (!hot_a) snap_sync_copy(c, true);
+                if (!hot_b) snap_sync_copy(c, false);
+            }
             c->a->activate();
             kv_restore(c, true, slot);
-            c->a->load_state_dev(c->snap_a[slot]);
+            if (hot_a) c->a->load_state_dev(c->snap_stage_a);
+            else if (hot_a_multi) c->a->load_state_dev(c->sh->a_stage[c->slot][hot_a_r]);
+            else {
+                if (c->snap_direct && c->sh->a_used[c->slot]) c->a->wait_copy_done(c->sh->a_done[c->slot]);
+                snap_restore_state(c, true, slot);
+            }
             c->b->activate();
             kv_restore(c, false, slot);
-            c->b->load_state_dev(c->snap_b[slot]);
+            if (hot_b) c->b->load_state_dev(c->snap_stage_b);
+            else if (hot_b_multi) c->b->load_state_dev(c->sh->b_stage[c->slot][hot_b_r]);
+            else {
+                if (c->snap_direct && c->sh->b_used[c->slot]) c->b->wait_copy_done(c->sh->b_done[c->slot]);
+                snap_restore_state(c, false, slot);
+            }
+            if (c->snap_direct) {
+                c->a->activate();
+                c->a->sync_state_stream();
+                c->b->activate();
+                c->b->sync_state_stream();
+            } else if (c->snap_host) {
+                if (!hot_a) {
+                    c->a->activate();
+                    c->a->sync_state_stream();
+                }
+                if (!hot_b) {
+                    c->b->activate();
+                    c->b->sync_state_stream();
+                }
+            }
             // The snapshot may belong to another conversation: the prefix is the current prompt's, not the
             // previous c->seq's. PLE n-gram rows and future n-gram lookups read these tokens.
             c->seq.assign(toks, toks + c->snap_pos[slot]);
@@ -768,7 +1278,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                     }
                     c->a->activate();
                     for (const auto& pr : periods)
-                        if (pr.pos == n0 + p) c->a->save_state_dev(c->snap_a[pr.slot]);
+                        if (pr.pos == n0 + p) snap_save(c, true, pr.slot);
                     kv_before_write(c, true, n0 + p, m);
                     c->a->forward(tk + p, m, n0 + p, nullptr, false);
                     memcpy(c->pbuf[slot], c->a->stage_res(), (size_t)m * c->hc * 4);
@@ -799,7 +1309,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 kv_before_write(c, false, it.pos, it.count);
                 c->b->forward_res(c->pbuf[it.slot], it.count, it.pos, nullptr, false);
                 for (const auto& pr : periods)
-                    if (pr.pos == it.pos + it.count) c->b->save_state_dev(c->snap_b[pr.slot]);
+                    if (pr.pos == it.pos + it.count) snap_save(c, false, pr.slot);
                 if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk + (it.pos - n0), it.count, it.pos);
                 {
                     std::lock_guard<std::mutex> lk(mu);
@@ -827,18 +1337,28 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             kv_save_snapshot(c, slot, (size_t)pr.pos);
         }
         if (c->snap_n > 0) {  // the end of a prompt is where the next prompt most likely shares its prefix
-            const int end_slots = c->snap_n - c->snap_period_n;
-            const int slot = c->snap_period_n + (c->snap_next_end++ % end_slots);
-            c->snap_pos[slot] = (size_t)done_n;
-            c->snap_h[slot] = c->seq_h;
-            c->snap_img[slot] = cur_has_img ? 1 : 0;
-            c->snap_periodic[slot] = 0;
-            c->snap_ts[slot] = ++c->snap_clock;
-            kv_save_snapshot(c, slot, (size_t)done_n);
-            c->a->activate();
-            c->a->save_state_dev(c->snap_a[slot]);
-            c->b->activate();
-            c->b->save_state_dev(c->snap_b[slot]);
+            int dup = -1;
+            for (int i = 0; i < c->snap_n; ++i)
+                if (c->snap_pos[i] == (size_t)done_n && c->snap_h[i].a == c->seq_h.a && c->snap_h[i].b == c->seq_h.b &&
+                    c->snap_img[i] == (cur_has_img ? 1 : 0) &&
+                    (!c->snap_kv || c->kv_ok[i].load(std::memory_order_relaxed)))
+                    dup = i;
+            if (dup >= 0) {
+                c->snap_ts[dup] = ++c->snap_clock;  // touch: the state is already in the hot stages / host
+            } else {
+                const int end_slots = c->snap_n - c->snap_period_n;
+                const int slot = c->snap_period_n + (c->snap_next_end++ % end_slots);
+                c->snap_pos[slot] = (size_t)done_n;
+                c->snap_h[slot] = c->seq_h;
+                c->snap_img[slot] = cur_has_img ? 1 : 0;
+                c->snap_periodic[slot] = 0;
+                c->snap_ts[slot] = ++c->snap_clock;
+                kv_save_snapshot(c, slot, (size_t)done_n);
+                c->a->activate();
+                snap_save(c, true, slot);
+                c->b->activate();
+                snap_save(c, false, slot);
+            }
         }
         c->img_spans.clear();
         if (done_tn < tn) {
@@ -856,11 +1376,14 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
 }
 
 int solo_split_step(void* h, int* out, int cap) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     try {
         if (c->stopped || cap < 1) return 0;
         if (c->budget == 0) { c->stopped = true; return 0; }
-        if (c->pipe && c->draft) {
+        ensure_shared_kv(c, (size_t)c->pos + 17);
+        static const int pipe_min = env_int("SOLO_SPLIT_PIPE_MIN", 256);
+        if (c->pipe && c->draft && (int)c->seq.size() >= pipe_min) {
             const int pos = c->pos, last = c->last;
             static const bool dbg = getenv("SOLO_DBG_PIPE") && atoi(getenv("SOLO_DBG_PIPE"));
             const double dq0 = now_s();
@@ -877,7 +1400,7 @@ int solo_split_step(void* h, int* out, int cap) {
                 }
             }
             if (hit) {
-                memcpy(c->rbuf, c->a->stage_res(), (size_t)c->hc * 4);
+                // c->rbuf already holds A's speculative residual saved at the end of the previous step
                 c->a_spec = false;
             } else {
                 c->a->activate();
@@ -959,6 +1482,10 @@ int solo_split_step(void* h, int* out, int cap) {
                 }
             }
             if (tw.joinable()) tw.join();
+            if (c->a_spec && ok) {
+                c->a->activate();
+                memcpy(c->rbuf, c->a->stage_res(), (size_t)c->hc * 4);
+            }
             const double dq5 = now_s();
             if (dbg)
                 fprintf(stderr, "pipe %s a=%.2f prep=%.2f b=%.2f samp=%.2f join=%.2f ms\n", hit ? "HIT " : "MISS",
@@ -1067,6 +1594,7 @@ int solo_split_step(void* h, int* out, int cap) {
 }
 
 int solo_split_force(void* h, int tok) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     try {
         if (c->a_spec) {
@@ -1115,6 +1643,7 @@ void solo_split_snap_stats(void* h, long* s) {
 }
 
 void solo_split_reset(void* h) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     c->a->activate();
     c->a->reset();
@@ -1144,6 +1673,12 @@ void solo_split_reset(void* h) {
     c->snap_next_period = 0;
     c->snap_next_end = 0;
     c->snap_max = 0;
+    if (c->sh->slots > 1) {
+        for (int r = 0; r < kHotB; ++r) release_b_stage(c, c->slot, r, false);
+        for (int r = 0; r < kHotA; ++r) release_a_stage(c, c->slot, r, false);
+        c->a->release_kv_slot(c->slot);
+        c->b->release_kv_slot(c->slot);
+    }
 }
 
 int solo_split_pos(void* h) { return ((SplitCtx*)h)->pos; }
@@ -1152,12 +1687,103 @@ int solo_split_batch(void* h) { return ((SplitCtx*)h)->a->opt.max_batch; }
 
 void solo_split_close(void* h) {
     auto* c = (SplitCtx*)h;
+    std::lock_guard<std::mutex> lk(c->sh->mu);
+    auto sh = c->sh;
+    if (sh->handles[c->slot] == c) sh->handles[c->slot] = nullptr;
+    bool last_handle = true;
+    for (int i = 0; i < sh->slots; ++i) if (sh->handles[i]) last_handle = false;
+    for (int r = 0; r < kHotB; ++r) release_b_stage(c, c->slot, r, false);
+    for (int r = 0; r < kHotA; ++r) release_a_stage(c, c->slot, r, false);
+    if (last_handle) {
+        for (int i = 0; i < 2; ++i) {
+            for (int r = 0; r < kHotB; ++r)
+                if (sh->b_stage[i][r]) release_b_stage(c, i, r, false);
+            for (int r = 0; r < kHotA; ++r)
+                if (sh->a_stage[i][r]) release_a_stage(c, i, r, false);
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (sh->b_copy[i]) {
+                cudaStreamSynchronize(sh->b_copy[i]);
+                cudaStreamDestroy(sh->b_copy[i]);
+                cudaEventDestroy(sh->b_ready[i]);
+                cudaEventDestroy(sh->b_done[i]);
+                sh->b_copy[i] = nullptr;
+                sh->b_ready[i] = sh->b_done[i] = nullptr;
+            }
+            if (sh->a_copy[i]) {
+                cudaStreamSynchronize(sh->a_copy[i]);
+                cudaStreamDestroy(sh->a_copy[i]);
+                cudaEventDestroy(sh->a_ready[i]);
+                cudaEventDestroy(sh->a_done[i]);
+                sh->a_copy[i] = nullptr;
+                sh->a_ready[i] = sh->a_done[i] = nullptr;
+            }
+        }
+    } else {
+        if (sh->b_copy[c->slot]) {
+            cudaStreamSynchronize(sh->b_copy[c->slot]);
+            cudaStreamDestroy(sh->b_copy[c->slot]);
+            cudaEventDestroy(sh->b_ready[c->slot]);
+            cudaEventDestroy(sh->b_done[c->slot]);
+            sh->b_copy[c->slot] = nullptr;
+            sh->b_ready[c->slot] = sh->b_done[c->slot] = nullptr;
+        }
+        if (sh->a_copy[c->slot]) {
+            cudaStreamSynchronize(sh->a_copy[c->slot]);
+            cudaStreamDestroy(sh->a_copy[c->slot]);
+            cudaEventDestroy(sh->a_ready[c->slot]);
+            cudaEventDestroy(sh->a_done[c->slot]);
+            sh->a_copy[c->slot] = nullptr;
+            sh->a_ready[c->slot] = sh->a_done[c->slot] = nullptr;
+        }
+    }
+    if (sh->slots > 1) {
+        c->a->activate();
+        c->a->select_slot(c->slot);
+        c->a->sync_state_stream();
+        c->a->release_kv_slot(c->slot);
+        c->b->activate();
+        c->b->select_slot(c->slot);
+        c->b->sync_state_stream();
+        c->b->release_kv_slot(c->slot);
+        cudaDeviceSynchronize();
+    }
+    if (c->astate) {
+        c->a->activate();
+        c->a->sync_state_stream();
+        cudaDeviceSynchronize();
+        cudaFree(c->astate);
+        c->astate = nullptr;
+    }
+    if (c->rbuf) { cudaFreeHost(c->rbuf); c->rbuf = nullptr; }
     if (c->pbuf[0]) cudaFreeHost(c->pbuf[0]);
     if (c->pbuf[1]) cudaFreeHost(c->pbuf[1]);
-    c->a->activate();
-    for (uint8_t* p : c->snap_a) if (p) cudaFree(p);
-    c->b->activate();
-    for (uint8_t* p : c->snap_b) if (p) cudaFree(p);
+    if (c->snap_direct) {
+        if (c->snap_host_a) cudaFreeHost(c->snap_host_a);
+        if (c->snap_host_b) cudaFreeHost(c->snap_host_b);
+    } else if (c->snap_host) {
+        c->a->activate();
+        if (c->snap_copy_a) cudaStreamSynchronize(c->snap_copy_a);
+        c->b->activate();
+        if (c->snap_copy_b) cudaStreamSynchronize(c->snap_copy_b);
+        c->a->activate();
+        if (c->snap_copy_a) cudaStreamDestroy(c->snap_copy_a);
+        if (c->snap_ready_a) cudaEventDestroy(c->snap_ready_a);
+        if (c->snap_done_a) cudaEventDestroy(c->snap_done_a);
+        if (c->snap_stage_a) cudaFree(c->snap_stage_a);
+        if (c->snap_host_a) cudaFreeHost(c->snap_host_a);
+        c->b->activate();
+        if (c->snap_copy_b) cudaStreamDestroy(c->snap_copy_b);
+        if (c->snap_ready_b) cudaEventDestroy(c->snap_ready_b);
+        if (c->snap_done_b) cudaEventDestroy(c->snap_done_b);
+        if (c->snap_stage_b) cudaFree(c->snap_stage_b);
+        if (c->snap_host_b) cudaFreeHost(c->snap_host_b);
+    } else {
+        c->a->activate();
+        for (uint8_t* p : c->snap_a) if (p) cudaFree(p);
+        c->b->activate();
+        for (uint8_t* p : c->snap_b) if (p) cudaFree(p);
+    }
     delete c;
 }
 
@@ -1165,25 +1791,26 @@ void solo_split_close(void* h) {
 // ---- vision: the mmproj runs on card 0 (the first stage, which also embeds), the rows go to its x0
 
 int solo_split_vision_open(void* h, const char* mmproj) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     try {
-        if (!c->vis) c->vis.reset(new Vision(mmproj, 0));
+        if (!c->sh->vis) c->sh->vis.reset(new Vision(mmproj, 0));
         // warm-up: runs every kernel once on a small grey image, so a broken projector fails at startup and the
         // first real request does not pay the module load
         {
             const int nx = 256, ny = 256;
-            const int n_tok = c->vis->n_tokens(nx, ny);
+            const int n_tok = c->sh->vis->n_tokens(nx, ny);
             std::vector<float> planar((size_t)3 * nx * ny, 0.f);  // (0.5 - 0.5) / 0.5 = 0
-            std::vector<float> rows((size_t)n_tok * c->vis->n_embd());
+            std::vector<float> rows((size_t)n_tok * c->sh->vis->n_embd());
             const double t0 = now_s();
-            c->vis->encode(planar.data(), nx, ny, rows.data());
+            c->sh->vis->encode(planar.data(), nx, ny, rows.data());
             double mn = 1e30, mx = -1e30;
             for (float v : rows) { if (v < mn) mn = v; if (v > mx) mx = v; }
             fprintf(stderr, "solo: vision warm-up %dx%d -> %d rows in %.0f ms (%.3f..%.3f)\n", nx, ny, n_tok,
                     (now_s() - t0) * 1e3, mn, mx);
         }
         c->a->activate();
-        return c->vis->n_embd();
+        return c->sh->vis->n_embd();
     } catch (const std::exception& e) {
         fprintf(stderr, "solo_split_vision_open: %s\n", e.what());
         return -1;
@@ -1191,17 +1818,19 @@ int solo_split_vision_open(void* h, const char* mmproj) {
 }
 
 int solo_split_vision_tokens(void* h, int nx, int ny) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
-    return c->vis ? c->vis->n_tokens(nx, ny) : -1;
+    return c->sh->vis ? c->sh->vis->n_tokens(nx, ny) : -1;
 }
 
 int solo_split_vision_encode(void* h, const float* planar, int nx, int ny, float* rows) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
-    if (!c->vis) return -1;
+    if (!c->sh->vis) return -1;
     try {
-        c->vis->encode(planar, nx, ny, rows);
+        c->sh->vis->encode(planar, nx, ny, rows);
         c->a->activate();
-        return c->vis->n_tokens(nx, ny);
+        return c->sh->vis->n_tokens(nx, ny);
     } catch (const std::exception& e) {
         fprintf(stderr, "solo_split_vision_encode: %s\n", e.what());
         return -1;
@@ -1209,6 +1838,7 @@ int solo_split_vision_encode(void* h, const float* planar, int nx, int ny, float
 }
 
 void solo_split_set_image(void* h, int pos0, int n_tok, const float* rows) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     c->a->activate();
     c->a->set_image(pos0, n_tok, rows);
@@ -1221,6 +1851,7 @@ void solo_split_set_image(void* h, int pos0, int n_tok, const float* rows) {
 }
 
 void solo_split_clear_image(void* h) {
+    SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     c->a->activate();
     c->a->clear_image();

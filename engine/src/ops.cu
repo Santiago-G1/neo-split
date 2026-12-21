@@ -1186,6 +1186,33 @@ __global__ void k_qsa_combine(const float* __restrict__ part, float* __restrict_
     out[((size_t)t * n_head + h) * HD + d] = x;
 }
 
+__global__ void k_qsa_combine_gate(const float* __restrict__ part, float* __restrict__ out, int n_head, int nch,
+                                    int int8, const float* __restrict__ qf) {
+    const int t = blockIdx.x, h = blockIdx.y;
+    const int d = threadIdx.x;
+    const float* p = part + ((size_t)t * n_head + h) * nch * (HD + 2);
+    float M = -INFINITY;
+    for (int c = 0; c < nch; ++c) M = fmaxf(M, p[c * (HD + 2)]);
+    float L = 0.f, acc = 0.f;
+    for (int c = 0; c < nch; ++c) {
+        const float mc = p[c * (HD + 2)];
+        if (mc == -INFINITY) continue;
+        const float f = expf(mc - M);
+        L += p[c * (HD + 2) + 1] * f;
+        acc += p[c * (HD + 2) + 2 + d] * f;
+    }
+    float x = acc / L;
+    if (int8) {
+        __shared__ float buf[HD];
+        buf[d] = x;
+        __syncthreads();
+        fwht_smem(buf + (d & ~63), 64, d & 63);
+        x = buf[d] * 0.125f;
+    }
+    x *= sigm(qf[(size_t)t * n_head * 2 * HD + h * 2 * HD + HD + d]);
+    out[((size_t)t * n_head + h) * HD + d] = x;
+}
+
 __global__ void k_gate_sigmoid_mul(float* __restrict__ o, const float* __restrict__ qf, int n_head) {
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;  // < n_head*256
@@ -2884,7 +2911,7 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
 // part must hold T*n_head*nch*(HD+2) floats (64 MB plus one token's 64 chunks). pos0 (host) only sizes the grid;
 // nch_force > 0 fixes the chunk count (CUDA graphs: the kernel derives the chunk length from the device position).
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
-                int n_kv, float scale, cudaStream_t st, const int* cells, const int* ncell, int lmax, int nch_force, int t1, int t2) {
+                int n_kv, float scale, cudaStream_t st, const int* cells, const int* ncell, int lmax, int nch_force, int t1, int t2, const float* gate_qf) {
     const bool S = kv.ring > 0;
     if (S && !kv.int8) throw std::runtime_error("K/V streaming: int8 cache only");
     if (t2 <= 0) t2 = T;
@@ -2924,7 +2951,10 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
         k_qsa_attend<true><<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
     else
         k_qsa_attend<false><<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
-    k_qsa_combine<<<dim3(T, n_head), HD, 0, st>>>(part, out, n_head, nch, kv.int8 ? 1 : 0);
+    if (gate_qf)
+        k_qsa_combine_gate<<<dim3(T, n_head), HD, 0, st>>>(part, out, n_head, nch, kv.int8 ? 1 : 0, gate_qf);
+    else
+        k_qsa_combine<<<dim3(T, n_head), HD, 0, st>>>(part, out, n_head, nch, kv.int8 ? 1 : 0);
     static const int chk = env_int("SOLO_ATTN_CHECK", 0);  // test: k_qsa_attend_s against k_qsa_attend
     if (chk && s_on && !S && cells && T > 16 && kv.int8) {
         static float* o2 = nullptr;

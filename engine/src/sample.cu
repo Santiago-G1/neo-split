@@ -162,11 +162,13 @@ __global__ void __launch_bounds__(NT) k_sample(const float* __restrict__ logits,
     bargmax(mv, mi, &s_bv, &s_bi);
     const float lmax = s_bv;
     const int amax = s_bi;
-    // top probability at temperature 1
-    float se = 0.f;
-    for (int i = threadIdx.x; i < V; i += NT) se += expf(l[i] - lmax);
-    se = bred(se, false);
-    if (threadIdx.x == 0 && out_p) out_p[r] = 1.0f / se;
+    // top probability at temperature 1 (only when the caller requested it)
+    if (out_p) {
+        float se = 0.f;
+        for (int i = threadIdx.x; i < V; i += NT) se += expf(l[i] - lmax);
+        se = bred(se, false);
+        if (threadIdx.x == 0) out_p[r] = 1.0f / se;
+    }
     if (sp.temp <= 0.f) {
         if (threadIdx.x == 0) out_tok[r] = amax;
         return;

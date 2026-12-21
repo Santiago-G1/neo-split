@@ -5,6 +5,8 @@
 #include "ops.h"
 #include "util.h"
 #include "bscan.cuh"
+#include "dequant.cuh"
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <vector>
@@ -68,10 +70,166 @@ __global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restri
     pk[pk_at(b, kst) + d] = norm_rope(mean, w, d, 4 * b, eps, base, n_rot);
 }
 
+__global__ void k_idx_pool_ring(const float* __restrict__ kraw, float* __restrict__ ring, float* __restrict__ pk,
+                                 size_t kst, const float* __restrict__ w, const int* __restrict__ dpos, int T,
+                                 float eps, float base, int n_rot) {
+    const int pos0 = *dpos;
+    const int b_hi = (pos0 + T - 4) >= 0 ? (pos0 + T - 4) / 4 : -1;
+    const int b = pos0 / 4 + blockIdx.x;
+    const int d = threadIdx.x;
+    if (b <= b_hi) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int p = 4 * b + i;
+            v[i] = p >= pos0 ? kraw[(size_t)(p - pos0) * ID + d] : ring[(p % 8) * ID + d];
+        }
+        const float mean = (((v[0] + v[1]) + v[2]) + v[3]) * 0.25f;
+        pk[pk_at(b, kst) + d] = norm_rope(mean, w, d, 4 * b, eps, base, n_rot);
+    }
+    // T == 1: the separate ring kernel only writes this token's raw key
+    ring[(pos0 % 8) * ID + d] = kraw[d];
+}
+
 __global__ void k_idx_ring(const float* __restrict__ kraw, float* __restrict__ ring, const int* __restrict__ dpos, int T) {
     const int pos0 = *dpos;
     const int d = threadIdx.x;
     for (int p = max(pos0, pos0 + T - 8); p < pos0 + T; ++p) ring[(p % 8) * ID + d] = kraw[(size_t)(p - pos0) * ID + d];
+}
+
+// ---- qsa_prep body (same arithmetic as k_qsa_prep in ops.cu), callable from the fused score kernel ----
+constexpr int QHD = 256;
+__device__ __forceinline__ float qp_wsum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float qp_wmax(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float qp_bsum(float v) {
+    __shared__ float sh[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    v = qp_wsum(v);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    const int nw = blockDim.x >> 5;
+    v = lane < nw ? sh[lane] : 0.f;
+    return qp_wsum(v);
+}
+__device__ void qp_fwht(float* v, int n, int tid) {
+    for (int h = 1; h < n; h <<= 1) {
+        __syncthreads();
+        float a = 0.f, b = 0.f;
+        int i = 0;
+        const bool lead = (tid & h) == 0;
+        if (lead) {
+            i = tid;
+            a = v[i];
+            b = v[i + h];
+        }
+        __syncthreads();
+        if (lead) {
+            v[i] = a + b;
+            v[i + h] = a - b;
+        }
+    }
+    __syncthreads();
+}
+__device__ __forceinline__ void qsa_prep_dev(int t, int hh, const float* __restrict__ qf, const float* __restrict__ kin,
+                                             const float* __restrict__ vin, const float* __restrict__ q_norm,
+                                             const float* __restrict__ k_norm, float* __restrict__ q_out, KVView kv,
+                                             const int* __restrict__ dpos, int n_head, int n_kv, float eps,
+                                             float rope_base, int n_rot) {
+    const int d = threadIdx.x;
+    const int pos = *dpos + t;
+    __shared__ float buf[QHD];
+    const bool is_q = hh < n_head;
+    const bool is_k = !is_q && hh < n_head + n_kv;
+    float x;
+    if (is_q) x = qf[(size_t)t * n_head * 2 * QHD + hh * 2 * QHD + d];
+    else if (is_k) x = kin[(size_t)t * n_kv * QHD + (hh - n_head) * QHD + d];
+    else x = vin[(size_t)t * n_kv * QHD + (hh - n_head - n_kv) * QHD + d];
+    if (is_q || is_k) {
+        const float ss = qp_bsum(x * x);
+        const float scale = rsqrtf(ss / QHD + eps);
+        x = (x * scale) * (is_q ? q_norm[d] : k_norm[d]);
+        buf[d] = x;
+        __syncthreads();
+        const int half = n_rot / 2;
+        if (d < n_rot) {
+            const int i = d < half ? d : d - half;
+            const float theta_scale = powf(rope_base, -2.0f / n_rot);
+            const float theta = (float)pos * powf(theta_scale, (float)i);
+            const float c = cosf(theta), s = sinf(theta);
+            const float x0 = buf[i], x1 = buf[i + half];
+            x = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
+        }
+        __syncthreads();
+    }
+    if (kv.int8) {
+        buf[d] = x;
+        const int n = is_q || is_k ? QHD : 64;
+        const int base = is_q || is_k ? 0 : (d & ~63);
+        __syncthreads();
+        qp_fwht(buf + base, n, d - base);
+        x = buf[d] * (is_q || is_k ? 0.0625f : 0.125f);
+    }
+    if (is_q) {
+        q_out[((size_t)t * n_head + hh) * QHD + d] = x;
+        return;
+    }
+    const int h = is_k ? hh - n_head : hh - n_head - n_kv;
+    void* cache = is_k ? kv.k : kv.v;
+    if (kv.int8) {
+        const float amax = qp_wmax(fabsf(x));
+        const float dd = amax / 127.0f;
+        const float id = dd ? 1.0f / dd : 0.0f;
+        const int row = kv.ring > 0 ? pos % kv.ring : pos;
+        block_q8_0* blk = (block_q8_0*)cache + ((size_t)row * n_kv + h) * (QHD / 32) + d / 32;
+        blk->qs[d % 32] = (int8_t)roundf(x * id);
+        if ((d % 32) == 0) blk->d = __float2half(dd);
+    } else {
+        ((half*)cache)[((size_t)pos * n_kv + h) * QHD + d] = __float2half(x);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_idx_score_qprep(
+    const float* __restrict__ q, const float* __restrict__ pk, size_t kst, float* __restrict__ sc,
+    const int* __restrict__ dpos, int t1, int heads, int nvmax, int gx, const float* __restrict__ qf,
+    const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qsa_qnorm,
+    const float* __restrict__ qsa_knorm, float* __restrict__ q_out, KVView kv, int n_head, int n_kv, float eps,
+    float rope_base, int n_rot) {
+    if (blockIdx.x < gx) {
+        const int pos0 = *dpos + t1;
+        const int t = blockIdx.y;
+        const int lane = threadIdx.x & 31;
+        const int nv = (pos0 + t + 1) / 4;
+        float qv[4][4];
+        for (int h = 0; h < heads && h < 4; ++h) {
+            const float4 f = *(const float4*)(q + ((size_t)t * heads + h) * ID + lane * 4);
+            qv[h][0] = f.x; qv[h][1] = f.y; qv[h][2] = f.z; qv[h][3] = f.w;
+        }
+        const float wgt = 1.0f / sqrtf((float)ID);
+        const int nwarp = gx * (blockDim.x >> 5);
+        for (int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); b < nv; b += nwarp) {
+            const float4 k = *(const float4*)(pk + pk_at(b, kst) + lane * 4);
+            float ssum = 0.f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float dd = qv[h][0] * k.x + qv[h][1] * k.y + qv[h][2] * k.z + qv[h][3] * k.w;
+                dd = wsum(dd);
+                ssum += fmaxf(dd, 0.f) * wgt;
+            }
+            if (lane == 0) sc[(size_t)t * nvmax + b] = ssum;
+        }
+    } else {
+        qsa_prep_dev(blockIdx.y, blockIdx.x - gx, qf, kin, vin, qsa_qnorm, qsa_knorm, q_out, kv, dpos, n_head, n_kv,
+                     eps, rope_base, n_rot);
+    }
 }
 
 __global__ void k_idx_q(float* __restrict__ q, const float* __restrict__ w, const int* __restrict__ dpos, float eps, float base, int n_rot) {
@@ -420,14 +578,19 @@ void idx_sel_check(const float* scores, int nv, const int* cl, const int* nc, co
 
 void idx_pool(const float* kraw, float* ring, float* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
               float rope_base, int n_rot, cudaStream_t st) {
+    if (T == 1) {
+        k_idx_pool_ring<<<1, ID, 0, st>>>(kraw, ring, pk, kst, k_norm, dpos, T, eps, rope_base, n_rot);
+        return;
+    }
     // a chunk of T tokens completes at most T/4 + 1 blocks; blocks past the last complete one return at once
     k_idx_pool<<<T / 4 + 1, ID, 0, st>>>(kraw, ring, pk, kst, k_norm, dpos, T, eps, rope_base, n_rot);
     k_idx_ring<<<1, ID, 0, st>>>(kraw, ring, dpos, T);
 }
 
-void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
+static void idx_select_impl(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
                 const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
-                cudaStream_t st) {
+                cudaStream_t st, bool use_prep, const float* qf, const float* kin, const float* vin, const float* qsa_qnorm,
+                const float* qsa_knorm, float* q_out, KVView kv, int n_head, int n_kv) {
     if (heads != 4) throw std::runtime_error("indexer: 4 heads expected");
     k_idx_q<<<dim3(T, heads), ID, 0, st>>>(q, q_norm, dpos, eps, rope_base, n_rot);
     const int nv = pos0 >= 0 ? std::min(nvmax, (pos0 + T) / 4 + 1) : nvmax;  // blocks in use: the score rows' length
@@ -445,7 +608,11 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
         int *cl = cells + (size_t)t1 * lmax, *nc = ncell + t1;
         if (tiled && T > 16)
             k_idx_score_t<<<dim3((nv + 127) / 128, (m + 31) / 32), 256, 0, st>>>(qq, pk, kst, scores, dpos, t1, m, nv);
-        else
+        else if (use_prep) {
+            const int np = n_head + 2 * n_kv;
+            k_idx_score_qprep<<<dim3(gx + np, m), wb * 32, 0, st>>>(qq, pk, kst, scores, dpos, t1, heads, nv, gx, qf, kin, vin,
+                                                                    qsa_qnorm, qsa_knorm, q_out, kv, n_head, n_kv, eps, rope_base, n_rot);
+        } else
             k_idx_score<<<dim3(gx, m), wb * 32, 0, st>>>(qq, pk, kst, scores, dpos, t1, heads, nv);
         const int tiles = (nv + TS - 1) / TS;
         const size_t so = ((size_t)T * nv + 3) / 4 * 4;
@@ -477,6 +644,22 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
             k_idx_select<<<m, 1024, 0, st>>>(scores, cl, nc, dpos, t1, nv, top_blocks, lmax);
         }
     }
+}
+
+void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
+                const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
+                cudaStream_t st) {
+    idx_select_impl(q, q_norm, pk, kst, scores, score_cap, nvmax, cells, ncell, dpos, pos0, T, heads, top_blocks, lmax, eps,
+                    rope_base, n_rot, st, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, KVView{}, 0, 0);
+}
+
+void idx_select_qsa_prep(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
+                const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
+                const float* qf, const float* kin, const float* vin, const float* qsa_qnorm, const float* qsa_knorm,
+                float* q_out, KVView kv, int n_head, int n_kv, cudaStream_t st) {
+    if (T != 1) throw std::runtime_error("idx_select_qsa_prep: T must be 1");
+    idx_select_impl(q, q_norm, pk, kst, scores, score_cap, nvmax, cells, ncell, dpos, pos0, T, heads, top_blocks, lmax, eps,
+                    rope_base, n_rot, st, true, qf, kin, vin, qsa_qnorm, qsa_knorm, q_out, kv, n_head, n_kv);
 }
 
 }  // namespace solo

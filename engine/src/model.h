@@ -61,6 +61,8 @@ struct ModelOptions {
     int logit_rows = 32;      // logits kept in VRAM at once (a draft window has up to 16)
     int kv_stream = -1;       // K/V streaming from system RAM (kvs.h): 1 on, 0 off, -1 when the K/V cache does not fit in VRAM
     int kv_window = 0;        // streaming: tokens of K/V per layer kept in VRAM with the context full; 0 = all that fit
+    size_t reserve_extra = 0; // VRAM left untouched by reserve() for allocations made after the model (vision, snapshots)
+    int slots = 1;            // concurrent sequence states sharing weights/scratch (1, or 2 with a VMM KV pool)
     int device = 0;
     // Layer split: trunk layers [layer_begin, layer_end) on this card. -1: through n_layer. The first stage embeds and the
     // last one runs the output head; in between the caller hands the residual over through pinned host memory.
@@ -107,7 +109,13 @@ public:
     // sample rows of the last call's logits on the GPU (tok: ids; top_p: top probability at temperature 1)
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
     void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);
-    void reset();  // clear the sequence state
+    void reset();  // clear the active slot's sequence state
+    void select_slot(int slot);  // switch the active sequence state/KV pool slot (slots > 1)
+    void release_kv_slot(int slot);  // multi-slot: return one sequence's VMM K/V pages to the shared pool
+    void ensure_kv(int slot, size_t length);  // map VMM pages needed by a sequence length
+    void trim_kv(int slot, size_t length);     // unmap pages beyond the live/snapshot coverage
+    void* vmm_stage_map(int idx, size_t bytes); // optional staging from the VMM pool (multi-slot snapshots)
+    void vmm_stage_release(int idx);
     // PLE n-gram rows depend on the recent tokens; restore the host history when a snapshot is loaded.
     void set_history(const int* tokens, int n);
     // Snapshot of everything that cannot be rolled back to an earlier token: GDN and PLE state, the indexer's open block, the MTP
@@ -116,6 +124,12 @@ public:
     size_t state_bytes() const;
     void save_state(uint8_t* host);
     void load_state(const uint8_t* host);
+    void load_state_async(const uint8_t* host);  // H2D copies on the model stream, no sync
+    void sync_state_stream();                   // wait for load_state_async / other stream work
+    // Snapshot to host without blocking the model stream: D2D into dev staging, then D2H on copy_st.
+    void save_state_async_host(uint8_t* host, uint8_t* staging, cudaStream_t copy_st, cudaEvent_t ready,
+                               cudaEvent_t done);
+    void wait_copy_done(cudaEvent_t done);      // order the model stream after a previous host copy
     // same snapshot to/from device memory (D2D): rollback of a speculative forward on a stage
     void save_state_dev(uint8_t* dev);
     void load_state_dev(const uint8_t* dev);
@@ -176,7 +190,7 @@ private:
     int own_page(int id);
     void write_out(int ai, int end);
     KVView kv_view(int ai, int T, int pos0);
-    void kv_attend(const KVView& kv, int ai, int T, int pos0, const int* dpos);
+    void kv_attend(const KVView& kv, int ai, int T, int pos0, const int* dpos, const float* gate_qf = nullptr);
     void reserve(size_t weights, int n_attn, int n_recr);
     void body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool deferred);
     void mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool kv_only = false);

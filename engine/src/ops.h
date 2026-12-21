@@ -45,7 +45,7 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
 // dpos: device position of the first token; pos0 (host) sizes the grid unless nch_force > 0.
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
                 int n_kv, float scale, cudaStream_t st, const int* cells = nullptr, const int* ncell = nullptr,
-                int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0);
+                int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0, const float* gate_qf = nullptr);
 // t1, t2 (t2 > 0; cells lists, T > 16): only the tokens [t1, t2) of the chunk
 
 // QSA indexer (llama.cpp build_qsa_sel): blocks of kpool=4 cells, each scored by one pooled key = rope(rms(mean of
@@ -60,6 +60,11 @@ void idx_pool(const float* kraw, float* ring, float* pk, size_t kst, const float
 void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
                 const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
                 cudaStream_t st);
+// decode T=1: runs qsa_prep in extra blocks of the score kernel (independent after the QKV matmuls)
+void idx_select_qsa_prep(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
+                const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
+                const float* qf, const float* kin, const float* vin, const float* qsa_qnorm, const float* qsa_knorm,
+                float* q_out, KVView kv, int n_head, int n_kv, cudaStream_t st);
 void gate_sigmoid_mul(float* o, const float* qf, int T, int n_head, int head_dim, cudaStream_t st);
 
 // MoE

@@ -47,6 +47,7 @@ set(SOLO_SRC
   src/gen.cpp
   src/model.cu
   src/vision.cu
+  src/vmm.cpp
 )
 add_library(solo STATIC ${SOLO_SRC})
 target_include_directories(solo PUBLIC src)
@@ -54,7 +55,8 @@ if(NEO_PORTABLE)
   target_link_libraries(solo PUBLIC CUDA::cudart_static)
   target_link_options(solo PUBLIC -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
 else()
-  target_link_libraries(solo PUBLIC CUDA::cudart)
+  find_library(CUDA_DRIVER cuda REQUIRED)
+  target_link_libraries(solo PUBLIC CUDA::cudart ${CUDA_DRIVER})
 endif()
 set_target_properties(solo PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF)
 

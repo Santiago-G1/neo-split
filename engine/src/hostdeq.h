@@ -1,6 +1,6 @@
 // Project Neo: host-side row dequantization for the embeddings that live outside VRAM.
 // The model's token embedding and per-layer (n-gram) table are stored quantized in the operator's
-// GGUF (Q5_K and IQ4_NL); the forward pass uploads one BF16 row per token, so they are decoded here.
+// GGUF (Q5_K, Q8_0 and IQ4_NL); the forward pass uploads one BF16 row per token, so they are decoded here.
 #pragma once
 #include "qtypes.h"
 
@@ -103,6 +103,16 @@ static inline void dequant_iq4nl_row_f32(const uint8_t* row, int64_t n, float* o
     }
 }
 
+static inline void dequant_q8_0_row_f32(const uint8_t* row, int64_t n, float* out) {
+    const int nb = (int)(n / 32);
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t)b * 34;
+        const float d = __half2float(*(const __half*)p);
+        const int8_t* qs = (const int8_t*)(p + 2);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float)qs[j];
+    }
+}
+
 static inline void dequant_row_f32(uint32_t type, const uint8_t* row, int64_t n, float* out) {
     switch (type) {
         case T_BF16:
@@ -115,6 +125,7 @@ static inline void dequant_row_f32(uint32_t type, const uint8_t* row, int64_t n,
             for (int64_t i = 0; i < n; ++i) out[i] = __half2float(*(const __half*)(row + i * 2));
             return;
         case T_Q5_K: dequant_q5k_row_f32(row, n, out); return;
+        case T_Q8_0: dequant_q8_0_row_f32(row, n, out); return;
         case T_IQ4_NL: dequant_iq4nl_row_f32(row, n, out); return;
         default: throw std::runtime_error("dequant_row_f32: unsupported outer embedding type");
     }
@@ -130,6 +141,16 @@ static inline void dequant_iq4nl_row(const uint8_t* row, int64_t n, uint16_t* ou
             out[b * 32 + j] = f32_to_f16(d * kIQ4NL[qs[j] & 0xF]);
             out[b * 32 + 16 + j] = f32_to_f16(d * kIQ4NL[qs[j] >> 4]);
         }
+    }
+}
+
+static inline void dequant_q8_0_row(const uint8_t* row, int64_t n, uint16_t* out) {
+    const int nb = (int)(n / 32);
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t)b * 34;
+        const float d = __half2float(*(const __half*)p);
+        const int8_t* qs = (const int8_t*)(p + 2);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = f32_to_f16(d * (float)qs[j]);
     }
 }
 
@@ -149,6 +170,9 @@ static inline void dequant_row_bf16(uint32_t type, const uint8_t* row, int64_t n
             return;
         case T_Q5_K:
             dequant_q5k_row(row, n, out);
+            return;
+        case T_Q8_0:
+            dequant_q8_0_row(row, n, out);
             return;
         case T_IQ4_NL:
             dequant_iq4nl_row(row, n, out);

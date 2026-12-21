@@ -8,6 +8,7 @@
 #include "qtypes.h"
 #include "hostdeq.h"
 #include "util.h"
+#include "vmm.h"
 
 #include <algorithm>
 #include <cmath>
@@ -95,6 +96,18 @@ struct Model::Impl {
     size_t img_cap = 0, img_used = 0;
     ImgRows imgs[4];
     int n_imgs = 0;
+    // concurrent sequence slots (SOLO_SPLIT_SLOTS=2): shared weights/scratch, per-slot recurrent/KV state
+    int nslots = 1, cur_slot = 0;
+    float *conv_s[2] = {}, *ssm_s[2] = {}, *ple_s[2] = {}, *ring_s[2] = {}, *mtp_s[2] = {};
+    void *kcache_s[2] = {}, *vcache_s[2] = {};
+    float *pk_s[2] = {};
+    std::vector<int> history_s[2];
+    int last_V_s[2] = {}, last_draft_s[2] = {};
+    float *d_img_s[2] = {};
+    size_t img_cap_s[2] = {}, img_used_s[2] = {};
+    ImgRows imgs_s[2][4] = {};
+    int n_imgs_s[2] = {};
+    std::unique_ptr<VmmPool> vmm;
     int last_V = 0, draft_V = 0;  // vocabulary of the last head call; of the MTP draft head (0: all)
     // draft set (SOLO_DRAFT_SET): the chosen output rows gathered into dset_w; dset_map[i] = token id of row i
     DW dset_w;
@@ -698,14 +711,42 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     im->dry_bytes = 0;
     // state
     const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;  // 8192 conv channels
-    im->conv_state = im->fbuf((size_t)n_recr * 3 * C);
-    im->ssm_state = im->fbuf((size_t)n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state);
-    im->ple_hist = im->fbuf((size_t)(hp.ple_kernel - 1) * hp.ple_ngram * hp.hc * hp.n_embd);
+    const int NS = std::max(1, std::min(2, opt.slots));
+    if (NS > 1 && pool > 0) throw std::runtime_error("SOLO_SPLIT_SLOTS>1 is not compatible with K/V streaming");
+    im->nslots = NS;
+    for (int sl = 0; sl < NS; ++sl) {
+        im->conv_s[sl] = im->fbuf((size_t)n_recr * 3 * C);
+        im->ssm_s[sl] = im->fbuf((size_t)n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state);
+        im->ple_s[sl] = im->fbuf((size_t)(hp.ple_kernel - 1) * hp.ple_ngram * hp.hc * hp.n_embd);
+    }
+    im->conv_state = im->conv_s[0];
+    im->ssm_state = im->ssm_s[0];
+    im->ple_hist = im->ple_s[0];
     im->kv_row_bytes = opt.kv_int8 ? (size_t)(hp.head_dim / 32) * 34 : (size_t)hp.head_dim * 2;
     im->kv_rows = pool > 0 ? kv_ring(batch) : ctx;
     const size_t kv_bytes = (size_t)n_attn * im->kv_rows * hp.n_kv * im->kv_row_bytes;
-    im->kcache = im->dalloc(2 * kv_bytes, "K/V cache");
-    im->vcache = (uint8_t*)im->kcache + kv_bytes;
+    if (NS > 1) {
+        if (im->dry) {
+            im->dry_bytes += VmmPool::plan_bytes(NS, n_attn, ctx, im->kv_row_bytes, hp.n_kv, hp.idx_dim);
+        } else {
+            im->vmm = std::make_unique<VmmPool>();
+            im->vmm->init(NS, n_attn, ctx, im->kv_row_bytes, hp.n_kv, hp.idx_dim);
+            for (int sl = 0; sl < NS; ++sl) {
+                im->kcache_s[sl] = im->vmm->kv_base(sl);
+                im->vcache_s[sl] = im->vmm->v_base(sl);
+                im->pk_s[sl] = im->vmm->pk_base(sl);
+            }
+            im->kcache = im->kcache_s[0];
+            im->vcache = im->vcache_s[0];
+            im->pk = im->pk_s[0];
+            im->kst = PK_GROUP / 4;
+        }
+    } else {
+        im->kcache = im->dalloc(2 * kv_bytes, "K/V cache");
+        im->vcache = (uint8_t*)im->kcache + kv_bytes;
+        im->kcache_s[0] = im->kcache;
+        im->vcache_s[0] = im->vcache;
+    }
     if (pool > 0) {
         Impl::Stream& K = im->ks;
         K.ring = im->kv_rows;
@@ -727,8 +768,9 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
         K.empties = ib(K.slots);
         K.cnt = (long long*)ib(8);
         K.d_pt = (uint8_t**)ib(2 * (size_t)(ctx / PAGE_TOKENS + 2));
-    } else {
+    } else if (NS == 1) {
         im->pk = im->fbuf((size_t)n_attn * (ctx / 4 + 1) * hp.idx_dim);
+        im->pk_s[0] = im->pk;
         im->kst = PK_GROUP / 4;
     }
 
@@ -765,7 +807,8 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
         const size_t pn = 64 * 1024 * 1024 / 4;
         im->part = (size_t)T * HC >= pn ? im->xn : im->fbuf(pn + (size_t)hp.n_head * 64 * (hp.head_dim + 2));
     }
-    im->ring = im->fbuf((size_t)n_attn * 8 * hp.idx_dim);
+    for (int sl = 0; sl < NS; ++sl) im->ring_s[sl] = im->fbuf((size_t)n_attn * 8 * hp.idx_dim);
+    im->ring = im->ring_s[0];
     im->kraw = im->fbuf((size_t)T * hp.idx_dim);
     im->qidx = im->fbuf((size_t)T * hp.idx_heads * hp.idx_dim);
     im->lmax = hp.idx_topk + hp.kpool - 1;
@@ -829,12 +872,20 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
         im->pend_g = im->pend_b + pb;
         im->pend_ple = im->pend_g + pb;
         im->mtp_hin = im->qkvz;  // consumed by mtp_prep, the first kernel of the MTP block
-        im->mtp_pending = im->fbuf((size_t)HC);
+        for (int sl = 0; sl < NS; ++sl) im->mtp_s[sl] = im->fbuf((size_t)HC);
+        im->mtp_pending = im->mtp_s[0];
         im->d_tok = (int*)im->dalloc(Impl::LOGIT_T * sizeof(int));
         im->d_p = im->fbuf(Impl::LOGIT_T);
         im->mtp_hout = im->fbuf((size_t)(env_int("SOLO_MTP_KV", 1) ? 1 : T) * HC);  // drafts: one row
         im->eh_in = im->qf;  // aliases the attention buffers (MTP input, consumed before the MTP attention)
     }
+    for (int sl = 0; sl < NS; ++sl) {
+        im->last_V_s[sl] = hp.n_vocab;
+        im->last_draft_s[sl] = 0;
+    }
+    im->cur_slot = 0;
+    im->last_V = hp.n_vocab;
+    im->last_draft = false;
     im->dry = false;
     const size_t other = gemm_vram(batch) + matvec_vram() + hc_tail_vram();
     if (dry) return im->dry_bytes + other;
@@ -855,13 +906,14 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
     // left to the driver: kernel stacks, pooling of small allocations (measured: 2-6 MiB)
     const size_t margin = (size_t)env_int("SOLO_VRAM_MARGIN", 24) << 20;
     const size_t smargin = std::max(margin, (size_t)env_int("SOLO_KV_MARGIN", 150) << 20);  // streaming takes all but this
+    const size_t reserve_extra = opt.reserve_extra;
     const double MB = 1048576.0;
     auto kvb = [&](int rows) { return (size_t)2 * n_attn * rows * hp.n_kv * im->kv_row_bytes; };
     im->kv_row_bytes = opt.kv_int8 ? (size_t)(hp.head_dim / 32) * 34 : (size_t)hp.head_dim * 2;
     auto need = [&](int ctx, int b, size_t pool = 0) {
         // streaming: the driver's page tables for the mapped system memory come on top (14 MiB for 9.4 GB)
         const size_t maps = pool ? (size_t)n_attn * (ctx / 4 + 1) * KVS_BLOCK / 512 : 0;
-        return gpu_round(weights) + alloc_buffers(n_attn, n_recr, ctx, b, pool, true) + (pool ? smargin : margin) + maps;
+        return gpu_round(weights) + alloc_buffers(n_attn, n_recr, ctx, b, pool, true) + (pool ? smargin : margin) + maps + reserve_extra;
     };
     const int mode = opt.kv_int8 ? (getenv("SOLO_KV_STREAM") ? env_int("SOLO_KV_STREAM", -1) : opt.kv_stream) : 0;
     const int want = env_int("SOLO_KV_WINDOW", opt.kv_window);
@@ -946,6 +998,8 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
                 cand[0], fr / MB, opt.max_ctx, 10);
     opt.max_batch = pick;
     const size_t planned = need(opt.max_ctx, pick, pool) - (pool ? smargin : margin);
+    if (reserve_extra)
+        fprintf(stderr, "solo: reserving %.0f MiB of VRAM for post-load allocations (vision/external)\n", reserve_extra / MB);
     im->arena = (uint8_t*)gpu_alloc(weights, "weights");
     alloc_buffers(n_attn, n_recr, opt.max_ctx, pick, pool, false);
     // pinned host buffers
@@ -980,7 +1034,7 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
     if (env_int("SOLO_MEM_LOG", 0))
         fprintf(stderr, "solo: VRAM: %.1f MiB planned, %.1f MiB taken, %.1f MiB free\n", planned / MB, (fr - (double)f2) / MB, f2 / MB);
     // load-time scratch comes from buffers whose contents are set later
-    gpu_lend(im->kcache, kvb(im->kv_rows));
+    if (!im->vmm) gpu_lend(im->kcache, kvb(im->kv_rows));
     for (auto& b : im->blocks)
         if (b.second >= ((size_t)32 << 20) && b.first != im->kcache) gpu_lend(b.first, b.second);
 }
@@ -1004,6 +1058,19 @@ Model::~Model() {
     // this model's scratch is its own (scratch.h), and the card must be current before anything is freed: a worker thread
     // may have left another one current
     CK(cudaSetDevice(opt.device));
+    if (im->vmm) {
+        CK(cudaStreamSynchronize(im->st));
+        im->vmm.reset();
+    }
+    if (im->nslots > 1) {
+        im->d_img_s[im->cur_slot] = im->d_img;
+        for (int s = 0; s < im->nslots; ++s)
+            if (im->d_img_s[s]) { cudaFree(im->d_img_s[s]); im->d_img_s[s] = nullptr; }
+        im->d_img = nullptr;
+    } else if (im->d_img) {
+        cudaFree(im->d_img);
+        im->d_img = nullptr;
+    }
     gpu_seal(false);
     for (void* p : im->allocs) gpu_free(p);
     for (void* p : im->extra) gpu_free(p);
@@ -1140,15 +1207,28 @@ void Model::save_state(uint8_t* h) {
         h += p.n;
     }
 }
-void Model::load_state(const uint8_t* h) {
+void Model::load_state_async(const uint8_t* h) {
     for (auto& p : state_parts(*this)) {
         CK(cudaMemcpyAsync(p.p, h, p.n, cudaMemcpyHostToDevice, im->st));
         h += p.n;
     }
     im->last_V = hp.n_vocab;
     im->last_draft = false;
+}
+void Model::load_state(const uint8_t* h) {
+    load_state_async(h);
     CK(cudaStreamSynchronize(im->st));
 }
+void Model::sync_state_stream() { CK(cudaStreamSynchronize(im->st)); }
+void Model::save_state_async_host(uint8_t* host, uint8_t* staging, cudaStream_t copy_st, cudaEvent_t ready,
+                                  cudaEvent_t done) {
+    save_state_dev(staging);
+    CK(cudaEventRecord(ready, im->st));
+    CK(cudaStreamWaitEvent(copy_st, ready, 0));
+    CK(cudaMemcpyAsync(host, staging, state_bytes(), cudaMemcpyDeviceToHost, copy_st));
+    CK(cudaEventRecord(done, copy_st));
+}
+void Model::wait_copy_done(cudaEvent_t done) { CK(cudaStreamWaitEvent(im->st, done, 0)); }
 
 void Model::save_state_dev(uint8_t* d) {
     for (auto& p : state_parts(*this)) {
@@ -1164,6 +1244,38 @@ void Model::load_state_dev(const uint8_t* d) {
     im->last_V = hp.n_vocab;
     im->last_draft = false;
     CK(cudaStreamSynchronize(im->st));
+}
+
+void Model::select_slot(int slot) {
+    Impl& I = *im;
+    if (slot < 0 || slot >= I.nslots) throw std::runtime_error("bad sequence slot");
+    if (slot == I.cur_slot) return;
+    const int p = I.cur_slot;
+    I.last_V_s[p] = I.last_V;
+    I.last_draft_s[p] = I.last_draft;
+    I.history_s[p] = std::move(I.history);
+    I.d_img_s[p] = I.d_img;
+    I.img_cap_s[p] = I.img_cap;
+    I.img_used_s[p] = I.img_used;
+    I.n_imgs_s[p] = I.n_imgs;
+    for (int i = 0; i < 4; ++i) I.imgs_s[p][i] = I.imgs[i];
+    I.conv_state = I.conv_s[slot];
+    I.ssm_state = I.ssm_s[slot];
+    I.ple_hist = I.ple_s[slot];
+    I.ring = I.ring_s[slot];
+    I.mtp_pending = I.mtp_s[slot];
+    I.kcache = I.kcache_s[slot];
+    I.vcache = I.vcache_s[slot];
+    I.pk = I.pk_s[slot];
+    I.history = std::move(I.history_s[slot]);
+    I.last_V = I.last_V_s[slot];
+    I.last_draft = I.last_draft_s[slot] != 0;
+    I.d_img = I.d_img_s[slot];
+    I.img_cap = I.img_cap_s[slot];
+    I.img_used = I.img_used_s[slot];
+    I.n_imgs = I.n_imgs_s[slot];
+    for (int i = 0; i < 4; ++i) I.imgs[i] = I.imgs_s[slot][i];
+    I.cur_slot = slot;
 }
 
 void Model::reset() {
@@ -1191,6 +1303,36 @@ void Model::reset() {
         CK(cudaMemsetAsync(K.cnt, 0, 32, im->st));
     }
     CK(cudaStreamSynchronize(im->st));
+}
+
+void Model::release_kv_slot(int slot) {
+    if (im->vmm) im->vmm->release_slot(slot);
+}
+
+void Model::ensure_kv(int slot, size_t length) {
+    if (!im->vmm) return;
+    activate();
+    im->vmm->ensure(slot, length);
+}
+
+void Model::trim_kv(int slot, size_t length) {
+    if (!im->vmm) return;
+    activate();
+    sync_state_stream();
+    im->vmm->trim(slot, length);
+}
+
+void* Model::vmm_stage_map(int idx, size_t bytes) {
+    if (!im->vmm) return nullptr;
+    activate();
+    return im->vmm->stage_map(idx, bytes);
+}
+
+void Model::vmm_stage_release(int idx) {
+    if (!im->vmm) return;
+    activate();
+    sync_state_stream();
+    im->vmm->stage_release(idx);
 }
 
 void Model::set_history(const int* tokens, int n) {
@@ -1391,11 +1533,22 @@ void Model::set_image(int pos0, int n_tok, const float* rows) {
     CK(cudaMemcpy(I.d_img + I.img_used, rows, need * 4, cudaMemcpyHostToDevice));
     I.imgs[I.n_imgs++] = {pos0, n_tok, I.img_used};
     I.img_used += need;
+    if (I.nslots > 1) {
+        I.d_img_s[I.cur_slot] = I.d_img;
+        I.img_cap_s[I.cur_slot] = I.img_cap;
+        I.img_used_s[I.cur_slot] = I.img_used;
+        I.n_imgs_s[I.cur_slot] = I.n_imgs;
+        for (int i = 0; i < 4; ++i) I.imgs_s[I.cur_slot][i] = I.imgs[i];
+    }
 }
 
 void Model::clear_image() {
     im->n_imgs = 0;
     im->img_used = 0;
+    if (im->nslots > 1) {
+        im->n_imgs_s[im->cur_slot] = 0;
+        im->img_used_s[im->cur_slot] = 0;
+    }
 }
 
 const float* Model::stage_res() const { return im->h_res; }
@@ -1454,6 +1607,7 @@ void Model::forward_res(const float* res_host, int T, int pos0, float* logits_ho
 void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool deferred) {
     Impl& I = *im;
     cudaStream_t st = I.st;
+    if (I.vmm) I.vmm->ensure(I.cur_slot, (size_t)pos0 + T);
     const int E = hp.n_embd, HC = hp.hc * E, NH = hp.ple_heads, D = hp.ple_dim;
     if (!I.skip_embed) {
         if (I.outer_f32)
@@ -1744,6 +1898,7 @@ size_t Model::kv_token_bytes() const {
 void Model::kv_save_rows(int pos0, int n, void* host) {
     if (im->ks.on) throw std::runtime_error("kv_save_rows: K/V streaming is not supported");
     if (pos0 < 0 || n < 0 || pos0 + n > opt.max_ctx) throw std::runtime_error("kv_save_rows: range out of context");
+    if (im->vmm) im->vmm->ensure(im->cur_slot, (size_t)pos0 + n);
     const size_t rb = (size_t)hp.n_kv * im->kv_row_bytes, len = (size_t)n * rb;
     uint8_t* out = (uint8_t*)host;
     for (int il = stage_begin; il < stage_end; ++il) {
@@ -1760,6 +1915,7 @@ void Model::kv_save_rows(int pos0, int n, void* host) {
 void Model::kv_load_rows(int pos0, int n, const void* host) {
     if (im->ks.on) throw std::runtime_error("kv_load_rows: K/V streaming is not supported");
     if (pos0 < 0 || n < 0 || pos0 + n > opt.max_ctx) throw std::runtime_error("kv_load_rows: range out of context");
+    if (im->vmm) im->vmm->ensure(im->cur_slot, (size_t)pos0 + n);
     const size_t rb = (size_t)hp.n_kv * im->kv_row_bytes, len = (size_t)n * rb;
     const uint8_t* in = (const uint8_t*)host;
     for (int il = stage_begin; il < stage_end; ++il) {
@@ -1824,7 +1980,7 @@ void Model::write_out(int ai, int end) {
 }
 
 // attention of tokens that select cells outside the ring
-void Model::kv_attend(const KVView& kv0, int ai, int T, int pos0, const int* dpos) {
+void Model::kv_attend(const KVView& kv0, int ai, int T, int pos0, const int* dpos, const float* gate_qf) {
     Impl& I = *im;
     cudaStream_t st = I.st;
     Impl::Stream& K = I.ks;
@@ -1836,7 +1992,8 @@ void Model::kv_attend(const KVView& kv0, int ai, int T, int pos0, const int* dpo
     if (T <= 16) {
         kvs_fetch(kv, c, I.cells, I.ncell, T, I.lmax, top, K.mark, ++K.mark_stamp, stamp, K.list, K.cnt, st);
         MARK("a_fetch");
-        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax);
+        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax,
+                   0, 0, 0, gate_qf);
         return;
     }
     kv.slot = K.stage_of;
@@ -1847,7 +2004,8 @@ void Model::kv_attend(const KVView& kv0, int ai, int T, int pos0, const int* dpo
         K.staged += K.res[1];
         if (t2 <= t1) throw std::runtime_error("K/V streaming: no progress");
         MARK("a_fetch");
-        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax, 0, t1, t2);
+        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax, 0,
+                   t1, t2, gate_qf);
         t1 = t2;
     }
 }
@@ -1944,52 +2102,69 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     if (!dpos) dpos = I.d_pos;
     const int E = hp.n_embd;
     const int ai = L.attn_index;
-    if (!kv_only) mm(L.wq, I.mixed, I.qf, T, (int)L.wq.M, st);  // kv_only: qsa_prep's query output is not used
-    mm(L.wk, I.mixed, I.kk, T, (int)L.wk.M, st);
-    mm(L.wv, I.mixed, I.vv, T, (int)L.wv.M, st);
-    MARK("a_qkv");
-    const KVView kv = kv_view(ai, T, pos0);
-    qsa_prep(I.qf, I.kk, I.vv, L.q_norm, L.k_norm, I.qatt, kv, dpos, T, hp.n_head, hp.n_kv, hp.eps, hp.rope_base,
-             hp.n_rot, st);
-    MARK("a_prep");
-    // indexer: pool the blocks this chunk completes; select blocks once a token sees more than the budget
-    const int ID = hp.idx_dim;
-    const int nvmax = opt.max_ctx / 4 + 1;
-    float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
-    mm(L.idx_k, I.mixed, I.kraw, T, ID, st);
-    idx_pool(I.kraw, I.ring + (size_t)ai * 8 * ID, pk, I.kst, L.idx_k_norm, dpos, T, hp.eps, hp.rope_base, hp.n_rot, st);
-    MARK("a_idxpool");
-    if (kv_only) return;
-    if (sparse) {
+    const bool fuse_prep = env_int("SOLO_FUSE_PREP", 1) && T == 1 && sparse && !kv_only && !graph && !I.prof &&
+                           !getenv("SOLO_DUMP_CELLS");
+    KVView kv;
+    if (fuse_prep) {
+        mm(L.wq, I.mixed, I.qf, T, (int)L.wq.M, st);
+        mm(L.wk, I.mixed, I.kk, T, (int)L.wk.M, st);
+        mm(L.wv, I.mixed, I.vv, T, (int)L.wv.M, st);
+        kv = kv_view(ai, T, pos0);
+        const int ID = hp.idx_dim;
+        const int nvmax = opt.max_ctx / 4 + 1;
+        float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
+        mm(L.idx_k, I.mixed, I.kraw, T, ID, st);
+        idx_pool(I.kraw, I.ring + (size_t)ai * 8 * ID, pk, I.kst, L.idx_k_norm, dpos, T, hp.eps, hp.rope_base, hp.n_rot, st);
         mm(L.idx_q, I.mixed, I.qidx, T, hp.idx_heads * ID, st);
-        idx_select(I.qidx, L.idx_q_norm, pk, I.kst, I.iscore, I.iscore_cap, nvmax, I.cells, I.ncell, dpos, graph ? -1 : pos0, T, hp.idx_heads,
-                   hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, st);
-        MARK("a_select");
-        // test: append the block selections (first cell of each block) of the calls from position SOLO_DUMP_FROM on to FILE.<layer>
-        static const char* dump = getenv("SOLO_DUMP_CELLS");
-        static const int dump_l = env_int("SOLO_DUMP_LAYER", -1), dump_from = env_int("SOLO_DUMP_FROM", 0);  // layer -1: all
-        if (dump && (ai == dump_l || dump_l < 0) && pos0 >= dump_from) {
-            const int nb = hp.idx_topk / hp.kpool;
-            std::vector<int> nc(T), cl((size_t)T * I.lmax), bl((size_t)T * nb);
-            CK(cudaStreamSynchronize(st));
-            CK(cudaMemcpy(nc.data(), I.ncell, T * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(cl.data(), I.cells, cl.size() * 4, cudaMemcpyDeviceToHost));
-            for (int t = 0; t < T; ++t)
-                for (int i = 0; i < nb; ++i) bl[(size_t)t * nb + i] = nc[t] < 0 ? -1 : cl[(size_t)t * I.lmax + 4 * i] / 4;
-            FILE* f = fopen(fmt("%s.%d", dump, ai).c_str(), "ab");
-            const int hdr[2] = {T, pos0};
-            fwrite(hdr, 4, 2, f);
-            fwrite(bl.data(), 4, bl.size(), f);
-            fclose(f);
+        idx_select_qsa_prep(I.qidx, L.idx_q_norm, pk, I.kst, I.iscore, I.iscore_cap, nvmax, I.cells, I.ncell, dpos, pos0, T,
+                            hp.idx_heads, hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, I.qf, I.kk, I.vv,
+                            L.q_norm, L.k_norm, I.qatt, kv, hp.n_head, hp.n_kv, st);
+    } else {
+        if (!kv_only) mm(L.wq, I.mixed, I.qf, T, (int)L.wq.M, st);  // kv_only: qsa_prep's query output is not used
+        mm(L.wk, I.mixed, I.kk, T, (int)L.wk.M, st);
+        mm(L.wv, I.mixed, I.vv, T, (int)L.wv.M, st);
+        MARK("a_qkv");
+        kv = kv_view(ai, T, pos0);
+        qsa_prep(I.qf, I.kk, I.vv, L.q_norm, L.k_norm, I.qatt, kv, dpos, T, hp.n_head, hp.n_kv, hp.eps, hp.rope_base,
+                 hp.n_rot, st);
+        MARK("a_prep");
+        // indexer: pool the blocks this chunk completes; select blocks once a token sees more than the budget
+        const int ID = hp.idx_dim;
+        const int nvmax = opt.max_ctx / 4 + 1;
+        float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
+        mm(L.idx_k, I.mixed, I.kraw, T, ID, st);
+        idx_pool(I.kraw, I.ring + (size_t)ai * 8 * ID, pk, I.kst, L.idx_k_norm, dpos, T, hp.eps, hp.rope_base, hp.n_rot, st);
+        MARK("a_idxpool");
+        if (kv_only) return;
+        if (sparse) {
+            mm(L.idx_q, I.mixed, I.qidx, T, hp.idx_heads * ID, st);
+            idx_select(I.qidx, L.idx_q_norm, pk, I.kst, I.iscore, I.iscore_cap, nvmax, I.cells, I.ncell, dpos, graph ? -1 : pos0, T, hp.idx_heads,
+                       hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, st);
+            MARK("a_select");
+            static const char* dump = getenv("SOLO_DUMP_CELLS");
+            static const int dump_l = env_int("SOLO_DUMP_LAYER", -1), dump_from = env_int("SOLO_DUMP_FROM", 0);
+            if (dump && (ai == dump_l || dump_l < 0) && pos0 >= dump_from) {
+                const int nb = hp.idx_topk / hp.kpool;
+                std::vector<int> nc(T), cl((size_t)T * I.lmax), bl((size_t)T * nb);
+                CK(cudaStreamSynchronize(st));
+                CK(cudaMemcpy(nc.data(), I.ncell, T * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(cl.data(), I.cells, cl.size() * 4, cudaMemcpyDeviceToHost));
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < nb; ++i) bl[(size_t)t * nb + i] = nc[t] < 0 ? -1 : cl[(size_t)t * I.lmax + 4 * i] / 4;
+                FILE* f = fopen(fmt("%s.%d", dump, ai).c_str(), "ab");
+                const int hdr[2] = {T, pos0};
+                fwrite(hdr, 4, 2, f);
+                fwrite(bl.data(), 4, bl.size(), f);
+                fclose(f);
+            }
         }
     }
     if (sparse && kv.lo > 0)
-        kv_attend(kv, ai, T, pos0, dpos);
+        kv_attend(kv, ai, T, pos0, dpos, I.qf);
     else
         qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, 1.0f / sqrtf((float)hp.head_dim), st,
-               sparse ? I.cells : nullptr, sparse ? I.ncell : nullptr, I.lmax, graph ? Impl::GRAPH_NCH : 0);
+               sparse ? I.cells : nullptr, sparse ? I.ncell : nullptr, I.lmax, graph ? Impl::GRAPH_NCH : 0, 0, 0, I.qf);
     MARK("a_attend");
-    gate_sigmoid_mul(I.att_o, I.qf, T, hp.n_head, hp.head_dim, st);
     mm(L.wo, I.att_o, I.blk_out, T, E, st);
 }
 
@@ -2199,9 +2374,10 @@ namespace solo {
 void Model::sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen) {
     Impl& I = *im;
     if (pen && !I.last_draft) penalize_rows(I.logits, rows, I.last_V, *pen, I.st);
-    sample_rows(I.logits, rows, I.last_V, sp, seed, I.d_tok, I.d_p, I.st);
+    sample_rows(I.logits, rows, I.last_V, sp, seed, I.d_tok, top_p ? I.d_p : nullptr, I.st);
     CK(cudaMemcpyAsync(I.h_tok, I.d_tok, rows * sizeof(int), cudaMemcpyDeviceToHost, I.st));
-    CK(cudaMemcpyAsync(I.h_p, I.d_p, rows * sizeof(float), cudaMemcpyDeviceToHost, I.st));
+    if (top_p)
+        CK(cudaMemcpyAsync(I.h_p, I.d_p, rows * sizeof(float), cudaMemcpyDeviceToHost, I.st));
     CK(cudaStreamSynchronize(I.st));
     memcpy(tok, I.h_tok, rows * sizeof(int));
     if (I.last_draft)
