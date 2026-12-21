@@ -303,11 +303,14 @@ class SplitEngine:
     """Two cards, one sequence: trunk layers 0..split on card 0, split..40 and the head on card 1.
     No MTP, no drafting, no parking and no prefix reuse; the API is the subset solo_server uses."""
 
-    def __init__(self, lib, model, ctx, batch, split):
-        self.L = ctypes.CDLL(lib)
+    def __init__(self, lib, model, ctx, batch, split, base=None, slot=0):
+        self.L = base.L if base is not None else ctypes.CDLL(lib)
         L = self.L
         L.solo_split_open.restype = ctypes.c_void_p
         L.solo_split_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        if hasattr(L, "solo_split_open_sibling"):
+            L.solo_split_open_sibling.restype = ctypes.c_void_p
+            L.solo_split_open_sibling.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.solo_split_prefill.restype = ctypes.c_int
         L.solo_split_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float,
                                          ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_ulonglong,
@@ -325,7 +328,12 @@ class SplitEngine:
         L.solo_split_ctx.argtypes = [ctypes.c_void_p]
         L.solo_split_batch.restype = ctypes.c_int
         L.solo_split_batch.argtypes = [ctypes.c_void_p]
-        self.h = L.solo_split_open(model.encode(), ctx, batch, split)
+        if base is None:
+            self.h = L.solo_split_open(model.encode(), ctx, batch, split)
+        else:
+            if not hasattr(L, "solo_split_open_sibling"):
+                raise EngineError("this engine library does not support multiple split workers")
+            self.h = L.solo_split_open_sibling(base.h, slot)
         if not self.h:
             raise EngineError("the two-card layer split could not be opened (see the server log)")
         self.n_ctx = L.solo_split_ctx(self.h)
@@ -614,6 +622,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                      ", images=%d" % images if images else ""),
                   file=sys.stderr, flush=True)
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
+        total_computed = max(0, computed or 0)
         client.progress = None
         while first == -3:
             client.check()
@@ -630,8 +639,10 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
             else:
                 ENGINE.clear_salt()
             first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
+            total_computed += max(0, computed or 0)
         if first < 0:
             raise EngineError("reading the prompt failed (see the server log)")
+        computed = total_computed
         t1 = time.time()
         ids = []
         done = 0
@@ -1355,6 +1366,8 @@ def main(gpus=None):
                     "fits, else as many as fit")
     ap.add_argument("--layer-split", type=int, default=0,
                     help="two cards, one sequence: trunk layers 0..N on card 0 and N..40 plus the head on card 1 (0: off)")
+    ap.add_argument("--workers", type=int, default=int(os.environ.get("SOLO_SPLIT_WORKERS", "1")),
+                    help="layer-split: concurrent sequence slots on the shared split model (1 or 2)")
     ap.add_argument("--alias", default="qwen4-35b-a3b")
     ap.add_argument("--reasoning-effort", default="xhigh", choices=["off", "low", "high", "xhigh"])
     ap.add_argument("--loop-guard", default=os.environ.get("SOLO_LOOP_GUARD", "nudge"), choices=list(LOOP_MODES),
@@ -1395,10 +1408,23 @@ def main(gpus=None):
     global IMG_TOK, VISION_OK
     IMG_TOK = kv.get("qwen4exp.ple.image_token_id", kv.get("clip.vision.image_token_id"))
     if ARGS.layer_split:
+        # Find the projector first so the VRAM planner can reserve room for it on card 0 when the stages load.
+        mmproj = os.environ.get("SOLO_MMPROJ") or find_mmproj(ARGS.model)
+        if mmproj and IMG_TOK is not None:
+            os.environ.setdefault("SOLO_VISION_RESERVE_MB", "1280")
+        if ARGS.workers not in (1, 2):
+            sys.exit(f"solo: --workers must be 1 or 2 (got {ARGS.workers})")
+        slots_env = os.environ.get("SOLO_SPLIT_SLOTS")
+        if slots_env is not None and slots_env != str(ARGS.workers):
+            sys.exit(f"solo: SOLO_SPLIT_SLOTS={slots_env} conflicts with --workers {ARGS.workers}")
+        os.environ["SOLO_SPLIT_SLOTS"] = str(ARGS.workers)
         eng = SplitEngine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, ARGS.layer_split)
+        engines = [eng]
+        for i in range(1, ARGS.workers):
+            engines.append(SplitEngine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, ARGS.layer_split,
+                                       base=eng, slot=i))
         # Open the projector before publishing the worker: /health keeps answering 503 until VISION_OK is
         # known, so an image request cannot race the warm-up and fail with "no projector is loaded".
-        mmproj = os.environ.get("SOLO_MMPROJ") or find_mmproj(ARGS.model)
         if mmproj and IMG_TOK is not None:
             try:
                 n = eng.vision_open(mmproj)
@@ -1406,7 +1432,7 @@ def main(gpus=None):
                 print(f"solo: vision tower {os.path.basename(mmproj)} ({n} row dims)", flush=True)
             except Exception as e:
                 print(f"solo: vision disabled: {e}", flush=True)
-        workers = [pool.Worker(0, 0, eng)]
+        workers = [pool.Worker(i, 0, engines[i]) for i in range(ARGS.workers)]
         POOL = pool.Pool(workers, None)
         WORKER = workers[0]
     else:
@@ -1436,7 +1462,7 @@ def main(gpus=None):
         POOL = pool.Pool(workers, store)
         WORKER = workers[0]  # the paths that do not route (one card)
     print(f"solo-p100 server on {ARGS.host}:{ARGS.port} (ctx {WORKER.engine.n_ctx}, batch {WORKER.engine.n_batch}, "
-          f"effort {ARGS.reasoning_effort})", flush=True)
+          f"workers {len(POOL.workers)}, effort {ARGS.reasoning_effort})", flush=True)
     while True:
         th.join(3600)
 
