@@ -1382,7 +1382,8 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         const bool small_pipe = sub_n > 1 && tn > 0 && tn <= batch && tn >= sub_min && tn <= sub_max;
         // 1536..batch prompts run A/B over two >=768-token chunks, keeping the MBT=32 MoE tiles.
         static const int big_pipe_on = env_int("SOLO_SPLIT_BIGPIPE", 1);
-        const bool big_pipe = big_pipe_on && tn > sub_max && tn <= batch && tn >= 1536;
+        // 1024..1535: anchor the first chunk at 768 (MBT=32); 1536..batch: two equal >=768 chunks.
+        const bool big_pipe = big_pipe_on && tn > sub_max && tn <= batch && tn >= 1024;
         // Balance mid-size multi-chunk prompts; keep the long-prompt chunking (and 33k outputs) unchanged.
         static const int balance_on = env_int("SOLO_SPLIT_BALANCE", 1);
         int chunk = batch;
@@ -1391,7 +1392,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             if (chunk < 64) chunk = 64;
             if (chunk > batch) chunk = batch;
         } else if (big_pipe) {
-            chunk = (tn + 1) / 2;
+            chunk = tn < 1536 ? 768 : (tn + 1) / 2;
         } else if (balance_on && tn > batch && tn <= 16384) {
             const int nch = (tn + batch - 1) / batch;
             chunk = (tn + nch - 1) / nch;
