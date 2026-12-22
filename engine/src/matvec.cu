@@ -657,12 +657,20 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         static const int h2_on = env_int("SOLO_HALF2", 1), h2_minc = env_int("SOLO_HALF2_MINC", 2);
         const bool hx = h2_on && nc >= h2_minc && nc <= H2_MAXC && K <= H2_MAXK && S.mv_xh;
         if (hx) k_x_to_h_ls<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, K, nc, S.mv_xhl, S.mv_xauxl);
+        static const int ls_r = env_int("SOLO_LS_R", 8);  // Q6L 5-column head: 8-row groups fit in 227 registers
         const long units = (nr + 1) / 2 * nch;
         dim3 grid((unsigned)std::min<long>((units + 3) / 4, 4L * LS_BLOCKS));
+        if (hx && T == T_Q6L && nc == 5 && ls_r == 8) {
+            const long u8 = ((nr + 7) / 8) * nch;
+            dim3 g8((unsigned)std::min<long>((u8 + 3) / 4, 4L * LS_BLOCKS));
+            k_ls_mvw<T, 5, 8, 1><<<g8, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y,
+                                                     ldy, mode, S.part, S.mv_xauxl, cnt);
+        } else {
 #define C(n) case n: if (hx) k_ls_mvw<T, n, 2, 1><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); \
                      else k_ls_mvw<T, n, 2, 0><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, ldy, mode, S.part, nullptr, cnt); break;
         switch (nc) { C(2) C(3) C(4) C(5) C(6) C(7) C(8) default: throw std::runtime_error("ls matvec: bad ncols"); }
 #undef C
+        }
     }
     if (nch > 1 && !cnt)
         k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(S.part, nch, nc, (int)nr, y, ldy,
