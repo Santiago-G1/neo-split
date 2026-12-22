@@ -1380,16 +1380,21 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         // T >= 768 takes the MoE MBT=32 path (model.cu); splitting it loses those tiles.
         static const int sub_max = env_int("SOLO_SPLIT_SUBCHUNK_MAX", 767);
         const bool small_pipe = sub_n > 1 && tn > 0 && tn <= batch && tn >= sub_min && tn <= sub_max;
+        // 1536..batch prompts run A/B over two >=768-token chunks, keeping the MBT=32 MoE tiles.
+        static const int big_pipe_on = env_int("SOLO_SPLIT_BIGPIPE", 1);
+        const bool big_pipe = big_pipe_on && tn > sub_max && tn <= batch && tn >= 1536;
         int chunk = batch;
         if (small_pipe) {
             chunk = (tn + sub_n - 1) / sub_n;
             if (chunk < 64) chunk = 64;
             if (chunk > batch) chunk = batch;
+        } else if (big_pipe) {
+            chunk = (tn + 1) / 2;
         }
         int done_tn = tn;  // pipeline cancellation may stop before tn
         if (tn <= 0) {
             // the prompt is already in the cards; the logits of the last processed token are the answer's input
-        } else if (tn <= batch && !small_pipe) {
+        } else if (tn <= batch && !small_pipe && !big_pipe) {
             c->a->activate();
             kv_before_write(c, true, n0, tn);
             c->a->forward(tk, tn, n0, nullptr, false);
