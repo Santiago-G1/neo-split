@@ -240,16 +240,45 @@ struct SplitCtx {
         const int nv = n + extra_n;
         auto it = idx3.find(h3(tok(nv - 3), tok(nv - 2), tok(nv - 1)));
         if (it != idx3.end()) {
+            static const int freq = env_int("SOLO_SPLIT_DRAFT_FREQ", 1);
             int best = -1, best_m = 0;
+            int cand_e[32], cand_m[32], nc = 0;
             const auto& v = it->second;
             for (int k = (int)v.size() - 1, tried = 0; k >= 0 && tried < 32; --k, ++tried) {
                 const int e = v[k];
                 if (e >= n) continue;
                 int m = 0;
                 while (m < 64 && e - m >= 0 && nv - 1 - m >= 0 && seq[e - m] == tok(nv - 1 - m)) ++m;
-                if (m > best_m) { best_m = m; best = e; }
+                if (m > best_m) best_m = m;
+                cand_e[nc] = e;
+                cand_m[nc] = m;
+                ++nc;
             }
-            if (best >= 0 && best_m >= std::max(3, lookup_min)) {
+            if (best_m >= std::max(3, lookup_min)) {
+                for (int i = 0; i < nc; ++i)
+                    if (cand_m[i] == best_m) { best = cand_e[i]; break; }  // most recent at the maximum match
+                if (freq && nc > 1) {
+                    int tokv[32], cnt[32], nt = 0;
+                    for (int i = 0; i < nc; ++i) {
+                        if (cand_m[i] != best_m || cand_e[i] + 1 >= n) continue;
+                        const int f = seq[cand_e[i] + 1];
+                        int j = 0;
+                        while (j < nt && tokv[j] != f) ++j;
+                        if (j == nt) { tokv[nt] = f; cnt[nt] = 1; ++nt; }
+                        else ++cnt[j];
+                    }
+                    if (nt > 0) {
+                        int bi = 0;
+                        for (int j = 1; j < nt; ++j) if (cnt[j] > cnt[bi]) bi = j;
+                        if (cnt[bi] > 1) {
+                            for (int i = 0; i < nc; ++i)
+                                if (cand_m[i] == best_m && cand_e[i] + 1 < n &&
+                                    seq[cand_e[i] + 1] == tokv[bi]) { best = cand_e[i]; break; }
+                        }
+                    }
+                }
+            }
+            if (best >= 0) {
                 const int len = std::min({maxlen, n - 1 - best, 2 * best_m});
                 for (int i = 1; i <= len; ++i) d.push_back(seq[best + i]);
                 if (!d.empty()) return (int)d.size();
