@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -118,6 +119,23 @@ struct SplitCtx {
     float* rbuf = nullptr;  // pinned copy of A's residual for the token being processed
     bool a_spec = false;
     int a_spec_tok = -1;
+    // Deeper pipeline (SOLO_SPLIT_PIPE_DEPTH=2): B verifies a 1-or-2-token chain (last + optional draft) while
+    // A prepares the next chain. The chain length adapts to the measured per-token acceptance (p2_acc).
+    bool pipe2 = false;
+    int p2_depth = 5;
+    double p2_min = 0.85;
+    double p2_min3 = 0.93;
+    double p2_min4 = 0.96;
+    double p2_min5 = 0.97;
+    double p2_min6 = 0.98;
+    double p2_min7 = 0.985;
+    double p2_min8 = 0.99;
+    int chain_n = 0;
+    int chain_tok[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    uint8_t* astate2 = nullptr;
+    uint8_t* p2_before = nullptr;  // state at the committed position (astate or astate2)
+    double p2_acc = 0.5;
+    long long p2_steps = 0, p2_draft = 0, p2_accept = 0;
     // Prompt-boundary state snapshots of both stages. Content-addressed by a chained 128-bit hash of the
     // prefix (tokens, image spans and request salt); positional fallback stays available with SOLO_SNAP_HASH=0.
     int snap_n = 0;
@@ -210,6 +228,49 @@ struct SplitCtx {
         for (int i = 1; i <= len; ++i) d.push_back(seq[best + i]);
         return (int)d.size();
     }
+    // Same lookup with up to two virtual suffix tokens that are not in seq yet (the speculative chain).
+    // Only committed seq positions are indexed as occurrences; the suffix is context only.
+    int lookup_draft_v(const int* extra, int extra_n, int maxlen, std::vector<int>& d) {
+        d.clear();
+        const int n = (int)seq.size();
+        if (maxlen <= 0 || n + extra_n < 3) return 0;
+        for (int i = std::max(indexed, 2); i < n; ++i) idx3[h3(seq[i - 2], seq[i - 1], seq[i])].push_back(i);
+        indexed = std::max(indexed, n);
+        auto tok = [&](int i) -> int { return i < n ? seq[i] : extra[i - n]; };
+        const int nv = n + extra_n;
+        auto it = idx3.find(h3(tok(nv - 3), tok(nv - 2), tok(nv - 1)));
+        if (it != idx3.end()) {
+            int best = -1, best_m = 0;
+            const auto& v = it->second;
+            for (int k = (int)v.size() - 1, tried = 0; k >= 0 && tried < 32; --k, ++tried) {
+                const int e = v[k];
+                if (e >= n) continue;
+                int m = 0;
+                while (m < 64 && e - m >= 0 && nv - 1 - m >= 0 && seq[e - m] == tok(nv - 1 - m)) ++m;
+                if (m > best_m) { best_m = m; best = e; }
+            }
+            if (best >= 0 && best_m >= std::max(3, lookup_min)) {
+                const int len = std::min({maxlen, n - 1 - best, 2 * best_m});
+                for (int i = 1; i <= len; ++i) d.push_back(seq[best + i]);
+                if (!d.empty()) return (int)d.size();
+            }
+        }
+        const int t1 = tok(nv - 1);
+        const int t0 = nv >= 2 ? tok(nv - 2) : -1;
+        for (int i = n - 1; i >= 1 && i >= n - 8192; --i)
+            if (seq[i - 1] == t0 && seq[i] == t1 && i + 1 < n) {
+                const int len = std::min(maxlen, n - (i + 1));
+                for (int k = 1; k <= len; ++k) d.push_back(seq[i + k]);
+                if (!d.empty()) return (int)d.size();
+            }
+        for (int i = n - 2; i >= 0 && i >= n - 8192; --i)
+            if (seq[i] == t1 && i + 1 < n) {
+                const int len = std::min(maxlen, n - (i + 1));
+                for (int k = 1; k <= len; ++k) d.push_back(seq[i + k]);
+                if (!d.empty()) return (int)d.size();
+            }
+        return 0;
+    }
     std::vector<int> stop;
     SampleParams sp;
     uint64_t seed = 0;
@@ -233,6 +294,92 @@ struct SharedGuard {
     SplitCtx* c;
     explicit SharedGuard(SplitCtx* ctx) : lk(ctx->sh->mu), c(ctx) { select_ctx_slot(c); }
 };
+
+static void pipe_setup(SplitCtx* c) {
+    if (!c->pipe) return;
+    const char* pd = getenv("SOLO_SPLIT_PIPE_DEPTH");
+    c->p2_depth = pd ? atoi(pd) : 5;
+    if (c->p2_depth < 1) c->p2_depth = 1;
+    if (c->p2_depth > 8) c->p2_depth = 8;
+    const char* pm = getenv("SOLO_SPLIT_PIPE2_MIN");
+    c->p2_min = pm ? atof(pm) : 0.85;
+    if (c->p2_min < 0.0) c->p2_min = 0.0;
+    if (c->p2_min > 1.0) c->p2_min = 1.0;
+    const char* pm3 = getenv("SOLO_SPLIT_PIPE3_MIN");
+    c->p2_min3 = pm3 ? atof(pm3) : 0.93;
+    if (c->p2_min3 < 0.0) c->p2_min3 = 0.0;
+    if (c->p2_min3 > 1.0) c->p2_min3 = 1.0;
+    const char* pm4 = getenv("SOLO_SPLIT_PIPE4_MIN");
+    c->p2_min4 = pm4 ? atof(pm4) : 0.96;
+    if (c->p2_min4 < 0.0) c->p2_min4 = 0.0;
+    if (c->p2_min4 > 1.0) c->p2_min4 = 1.0;
+    const char* pm5 = getenv("SOLO_SPLIT_PIPE5_MIN");
+    c->p2_min5 = pm5 ? atof(pm5) : 0.97;
+    if (c->p2_min5 < 0.0) c->p2_min5 = 0.0;
+    if (c->p2_min5 > 1.0) c->p2_min5 = 1.0;
+    const char* pm6 = getenv("SOLO_SPLIT_PIPE6_MIN");
+    c->p2_min6 = pm6 ? atof(pm6) : 0.98;
+    if (c->p2_min6 < 0.0) c->p2_min6 = 0.0;
+    if (c->p2_min6 > 1.0) c->p2_min6 = 1.0;
+    const char* pm7 = getenv("SOLO_SPLIT_PIPE7_MIN");
+    c->p2_min7 = pm7 ? atof(pm7) : 0.985;
+    if (c->p2_min7 < 0.0) c->p2_min7 = 0.0;
+    if (c->p2_min7 > 1.0) c->p2_min7 = 1.0;
+    const char* pm8 = getenv("SOLO_SPLIT_PIPE8_MIN");
+    c->p2_min8 = pm8 ? atof(pm8) : 0.99;
+    if (c->p2_min8 < 0.0) c->p2_min8 = 0.0;
+    if (c->p2_min8 > 1.0) c->p2_min8 = 1.0;
+    c->pipe2 = c->p2_depth >= 2;
+    c->a->activate();
+    CK(cudaMalloc(&c->astate, c->a->state_bytes()));
+    CK(cudaMallocHost(&c->rbuf, (size_t)c->hc * 4 * 8));
+    c->p2_before = c->astate;
+    if (c->pipe2) {
+        CK(cudaMalloc(&c->astate2, c->a->state_bytes()));
+        fprintf(stderr, "solo_split: pipeline verify depth up to %d (adaptive min %.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f)\n",
+                c->p2_depth, c->p2_min, c->p2_min3, c->p2_min4, c->p2_min5, c->p2_min6, c->p2_min7, c->p2_min8);
+    }
+    fprintf(stderr, "solo_split: pipeline speculation on, A state %.1f MB\n", c->a->state_bytes() / 1e6);
+}
+
+// Multi-token A forwards use the deferred verification path (and commit the whole speculative chain at once)
+// so the recurrent state matches the sequential single-token path bit for bit.
+static inline void pipe2_a_forward(SplitCtx* c, const int* tok, int n, int pos, bool no_lead_sync) {
+    c->a->forward(tok, n, pos, nullptr, false, n > 1, no_lead_sync);
+    if (n > 1) c->a->commit(n);
+}
+
+// Maximum chain length the current acceptance estimate allows (1, 2 or 3).
+static inline int pipe2_want_depth(const SplitCtx* c) {
+    int want = 1;
+    if (c->p2_depth >= 2 && c->p2_acc >= c->p2_min) want = 2;
+    if (c->p2_depth >= 3 && c->p2_acc >= c->p2_min3) want = 3;
+    if (c->p2_depth >= 4 && c->p2_acc >= c->p2_min4) want = 4;
+    if (c->p2_depth >= 5 && c->p2_acc >= c->p2_min5) want = 5;
+    if (c->p2_depth >= 6 && c->p2_acc >= c->p2_min6) want = 6;
+    if (c->p2_depth >= 7 && c->p2_acc >= c->p2_min7) want = 7;
+    if (c->p2_depth >= 8 && c->p2_acc >= c->p2_min8) want = 8;
+    return want;
+}
+
+// Return A to the committed sequence position before a prefill/force/reset changes the input.
+static void pipe_rollback(SplitCtx* c) {
+    if (!c->pipe) return;
+    if (c->pipe2) {
+        if (c->chain_n > 0 && c->p2_before) {
+            c->a->activate();
+            c->a->load_state_dev(c->p2_before);
+        }
+        c->chain_n = 0;
+        c->a_spec = false;
+        return;
+    }
+    if (c->a_spec) {
+        c->a->activate();
+        c->a->load_state_dev(c->astate);
+        c->a_spec = false;
+    }
+}
 
 static void materialize_stage_host(SplitCtx* c, int h, int r, bool stage_a) {
     SplitShared& sh = *c->sh;
@@ -752,12 +899,7 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
             const char* pe = getenv("SOLO_SPLIT_PIPE");
             c->pipe = !pe || atoi(pe) != 0;
         }
-        if (c->pipe) {
-            c->a->activate();
-            CK(cudaMalloc(&c->astate, c->a->state_bytes()));
-            CK(cudaMallocHost(&c->rbuf, (size_t)c->hc * 4));
-            fprintf(stderr, "solo_split: pipeline speculation on, A state %.1f MB\n", c->a->state_bytes() / 1e6);
-        }
+        pipe_setup(c.get());
         {  // prompt snapshots for prefix reuse after a divergent prompt (SOLO_SPLIT_SNAP=0 disables)
             const char* se = getenv("SOLO_SPLIT_SNAP");
             const char* sn = getenv("SOLO_SPLIT_SNAP_N");
@@ -901,11 +1043,7 @@ void* solo_split_open_sibling(void* h, int slot) {
         c->hc = base->hc;
         c->batch = base->batch;
         c->pipe = base->pipe;
-        if (c->pipe) {
-            c->a->activate();
-            CK(cudaMalloc(&c->astate, c->a->state_bytes()));
-            CK(cudaMallocHost(&c->rbuf, (size_t)c->hc * 4));
-        }
+        pipe_setup(c.get());
         {  // prompt snapshots for this sibling handle (same host-direct policy as the base in multi-slot mode)
             const char* se = getenv("SOLO_SPLIT_SNAP");
             const char* sn = getenv("SOLO_SPLIT_SNAP_N");
@@ -1013,11 +1151,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         c->sp.min_p = min_p;
         c->seed = seed;
         c->stopped = false;
-        if (c->a_spec) {  // A is one token ahead of the committed sequence: roll back
-            c->a->activate();
-            c->a->load_state_dev(c->astate);
-            c->a_spec = false;
-        }
+        pipe_rollback(c);  // A may be ahead of the committed sequence
         const size_t n_prompt = (size_t)n;
         if (n_prompt > 0) ++c->snap_requests;
         const size_t L = c->seq.size();
@@ -1108,6 +1242,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->idx3.clear();
             c->indexed = 0;
             c->seq_h = {HASH_A0, HASH_B0};
+            c->p2_acc = 0.5;  // a new conversation starts at depth 1 and ramps up from its own acceptance
         };
         bool snap_loaded = false;
         auto load_snap = [&](int slot) {
@@ -1375,6 +1510,163 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
     }
 }
 
+// B verifies a 1-2 token chain while A prepares the next one. The chain includes the pending token (last) plus
+// an optional draft; a failed next chain is rolled back to a D2D snapshot of the committed position.
+static int pipe2_step(SplitCtx* c, int* out, int cap) {
+    const int pos = c->pos;
+    const bool dbg = getenv("SOLO_DBG_PIPE") && atoi(getenv("SOLO_DBG_PIPE"));
+    const double t_start = now_s();
+    if (c->chain_n <= 0) {
+        if (!c->p2_before) c->p2_before = c->astate;
+        c->a->activate();
+        c->a->save_state_dev(c->p2_before);  // state at the committed position
+        int nt[8] = {c->last, -1, -1, -1, -1, -1, -1, -1};
+        const int want = pipe2_want_depth(c);
+        int nl = 1;
+        if (want > 1) {
+            std::vector<int> dd;
+            c->lookup_draft_v(&nt[0], 1, want - 1, dd);
+            nl = std::min(want, 1 + (int)dd.size());
+            for (int k = 1; k < nl; ++k) nt[k] = dd[k - 1];
+        }
+        c->a->activate();
+        kv_before_write(c, true, pos, nl);
+        pipe2_a_forward(c, nt, nl, pos, false);
+        memcpy(c->rbuf, c->a->stage_res(), (size_t)nl * c->hc * 4);
+        c->chain_n = nl;
+        c->chain_tok[0] = nt[0];
+        c->chain_tok[1] = nt[1];
+        c->chain_tok[2] = nt[2];
+        c->chain_tok[3] = nt[3];
+        c->chain_tok[4] = nt[4];
+        c->chain_tok[5] = nt[5];
+        c->chain_tok[6] = nt[6];
+        c->chain_tok[7] = nt[7];
+    }
+    const int L = c->chain_n;
+    uint8_t* snap_after = (c->p2_before == c->astate) ? c->astate2 : c->astate;
+    c->a->activate();
+    c->a->save_state_dev(snap_after);  // state after the ready chain
+    const int want = pipe2_want_depth(c);
+    const int gmax = std::min(want, std::min(c->p2_depth, L + 1));
+    std::vector<int> gd;
+    if (gmax > 0) c->lookup_draft_v(c->chain_tok, L, gmax, gd);
+    int g[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int gn = std::min(gmax, (int)gd.size());
+    for (int k = 0; k < gn; ++k) g[k] = gd[k];
+    bool aok = true;
+    std::thread tw;
+    if (gn > 0) {
+        c->spec_try++;
+        c->n_drafted++;
+        tw = std::thread([c, g, gn, pos, L, &aok]() {
+            try {
+                c->a->activate();
+                kv_before_write(c, true, pos + L, gn);
+                pipe2_a_forward(c, g, gn, pos + L, true);
+            } catch (...) {
+                aok = false;
+            }
+        });
+    }
+    c->b->activate();
+    kv_before_write(c, false, pos, L);
+    c->b->forward_res(c->rbuf, L, pos, nullptr, L > 1, L > 1, true);
+    int s[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    c->b->sample(L, c->sp, c->seed + pos, s, nullptr);
+    int i = 0;
+    while (i < L - 1 && s[i] == c->chain_tok[i + 1]) ++i;
+    const int raw_i = i;
+    for (int k = 0; k < i; ++k)
+        if (std::find(c->stop.begin(), c->stop.end(), c->chain_tok[k + 1]) != c->stop.end()) { i = k; break; }
+    i = std::min(i, cap - 1);
+    if (c->budget > 0) {
+        const int max_i = std::max(0, (int)c->budget - 1);
+        if (i > max_i) i = max_i;
+        c->budget -= i + 1;
+    }
+    const int n = i + 1;
+    const int m = i + 1;
+    if (L > 1) {
+        c->b->activate();
+        c->b->commit(n);
+    }
+    if (tw.joinable()) tw.join();
+    const bool guess_hit = gn > 0 && aok && n == L && s[L - 1] == g[0];
+    if (L >= 2) c->p2_acc = 0.8 * c->p2_acc + 0.2 * (raw_i >= 1 ? 1.0 : 0.0);
+    else if (gn > 0) c->p2_acc = 0.8 * c->p2_acc + 0.2 * (s[0] == g[0] ? 1.0 : 0.0);
+    c->p2_steps++;
+    c->p2_draft += (L - 1) + (gn > 0 ? 1 : 0);
+    c->p2_accept += raw_i + (guess_hit ? 1 : 0);
+    c->n_drafted += (L - 1) + (gn > 0 ? 1 : 0);
+    c->n_accepted += raw_i + (guess_hit ? 1 : 0);
+    const int new_pos = pos + n;
+    const int new_pending = s[i];
+    for (int k = 0; k < i; ++k) out[k] = c->chain_tok[k + 1];
+    out[i] = s[i];
+    for (int k = 0; k < n; ++k) {
+        hash_event(c->seq_h, 1, (uint32_t)c->chain_tok[k]);
+        c->seq.push_back(c->chain_tok[k]);
+    }
+    c->pos = new_pos;
+    c->last = new_pending;
+    if (guess_hit) {
+        c->a->activate();
+        memcpy(c->rbuf, c->a->stage_res(), (size_t)gn * c->hc * 4);
+        c->chain_n = gn;
+        c->chain_tok[0] = g[0];
+        c->chain_tok[1] = gn > 1 ? g[1] : -1;
+        c->chain_tok[2] = gn > 2 ? g[2] : -1;
+        c->chain_tok[3] = gn > 3 ? g[3] : -1;
+        c->chain_tok[4] = gn > 4 ? g[4] : -1;
+        c->chain_tok[5] = gn > 5 ? g[5] : -1;
+        c->chain_tok[6] = gn > 6 ? g[6] : -1;
+        c->chain_tok[7] = gn > 7 ? g[7] : -1;
+        c->p2_before = snap_after;
+    } else {
+        if (n == L) {
+            c->a->activate();
+            c->a->load_state_dev(snap_after);
+            c->p2_before = snap_after;
+        } else {
+            c->a->activate();
+            c->a->load_state_dev(c->p2_before);
+            kv_before_write(c, true, pos, n);
+            pipe2_a_forward(c, c->chain_tok, n, pos, false);
+            c->a->save_state_dev(c->p2_before);  // now the state at new_pos
+        }
+        int nt[8] = {new_pending, -1, -1, -1, -1, -1, -1, -1};
+        const int want2 = pipe2_want_depth(c);
+        int nl = 1;
+        if (want2 > 1) {
+            std::vector<int> dd;
+            c->lookup_draft_v(&new_pending, 1, want2 - 1, dd);
+            nl = std::min(want2, 1 + (int)dd.size());
+            for (int k = 1; k < nl; ++k) nt[k] = dd[k - 1];
+        }
+        c->a->activate();
+        kv_before_write(c, true, new_pos, nl);
+        pipe2_a_forward(c, nt, nl, new_pos, false);
+        memcpy(c->rbuf, c->a->stage_res(), (size_t)nl * c->hc * 4);
+        c->chain_n = nl;
+        c->chain_tok[0] = nt[0];
+        c->chain_tok[1] = nt[1];
+        c->chain_tok[2] = nt[2];
+        c->chain_tok[3] = nt[3];
+        c->chain_tok[4] = nt[4];
+        c->chain_tok[5] = nt[5];
+        c->chain_tok[6] = nt[6];
+        c->chain_tok[7] = nt[7];
+    }
+    if (std::find(c->stop.begin(), c->stop.end(), s[i]) != c->stop.end()) c->stopped = true;
+    c->n_steps++;
+    c->n_emitted += m;
+    if (dbg)
+        fprintf(stderr, "pipe2 %s L=%d i=%d n=%d gn=%d acc=%.2f t=%.2f ms\n", guess_hit ? "HIT " : "MISS", L, i, n,
+                gn, c->p2_acc, (now_s() - t_start) * 1e3);
+    return m;
+}
+
 int solo_split_step(void* h, int* out, int cap) {
     SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
@@ -1384,6 +1676,7 @@ int solo_split_step(void* h, int* out, int cap) {
         ensure_shared_kv(c, (size_t)c->pos + 17);
         static const int pipe_min = env_int("SOLO_SPLIT_PIPE_MIN", 256);
         if (c->pipe && c->draft && (int)c->seq.size() >= pipe_min) {
+            if (c->pipe2) return pipe2_step(c, out, cap);
             const int pos = c->pos, last = c->last;
             static const bool dbg = getenv("SOLO_DBG_PIPE") && atoi(getenv("SOLO_DBG_PIPE"));
             const double dq0 = now_s();
@@ -1597,11 +1890,7 @@ int solo_split_force(void* h, int tok) {
     SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
     try {
-        if (c->a_spec) {
-            c->a->activate();
-            c->a->load_state_dev(c->astate);
-            c->a_spec = false;
-        }
+        pipe_rollback(c);
         c->a->activate();
         kv_before_write(c, true, c->pos, 1);
         c->a->forward(&tok, 1, c->pos, nullptr, false);
@@ -1651,6 +1940,9 @@ void solo_split_reset(void* h) {
     c->b->reset();
     if (c->mtp) c->b->mtp_reset();
     c->a_spec = false;
+    c->chain_n = 0;
+    c->p2_before = c->astate;
+    c->p2_acc = 0.5;
     c->pos = 0;
     c->stopped = false;
     c->last = -1;
@@ -1754,6 +2046,12 @@ void solo_split_close(void* h) {
         cudaDeviceSynchronize();
         cudaFree(c->astate);
         c->astate = nullptr;
+    }
+    if (c->astate2) {
+        c->a->activate();
+        cudaDeviceSynchronize();
+        cudaFree(c->astate2);
+        c->astate2 = nullptr;
     }
     if (c->rbuf) { cudaFreeHost(c->rbuf); c->rbuf = nullptr; }
     if (c->pbuf[0]) cudaFreeHost(c->pbuf[0]);
