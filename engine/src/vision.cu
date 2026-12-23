@@ -13,6 +13,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -261,8 +262,65 @@ __global__ void k_softmax_rows(float* __restrict__ S, int rows, int cols, float 
     }
 }
 
+// FP16 score-buffer softmax: each thread keeps its raw columns in registers, reads the row once.
+__global__ void k_softmax_rows_cache_h(__half* __restrict__ S, int rows, int cols, float scale,
+                                       float* __restrict__ linv, int heads = 1, int ld = 0) {
+    const int r = blockIdx.x % rows;
+    const int h = blockIdx.x / rows;
+    __half* row = S + ((size_t)h * (ld ? ld : rows) + r) * cols;
+    __shared__ float red[32];
+    float vals[16];
+    float mx = -1e30f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = threadIdx.x + j * 256;
+        if (i < cols) {
+            vals[j] = __half2float(row[i]);
+            mx = fmaxf(mx, vals[j] * scale);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    const int wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if ((threadIdx.x & 31) == 0) red[wid] = mx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = -1e30f;
+        for (int i = 0; i < nw; i++) t = fmaxf(t, red[i]);
+        red[0] = t;
+    }
+    __syncthreads();
+    const float m = red[0];
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int i = threadIdx.x + j * 256;
+        if (i < cols) {
+            const float e = __expf(vals[j] * scale - m);
+            row[i] = __float2half(e);
+            s += e;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if ((threadIdx.x & 31) == 0) red[wid] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.f;
+        for (int i = 0; i < nw; i++) t += red[i];
+        if (linv) linv[(size_t)h * ld + r] = 1.f / t;
+        red[0] = 1.f / t;
+    }
+    if (!linv) {
+        __syncthreads();
+        const float inv = red[0];
+        for (int i = threadIdx.x; i < cols; i += blockDim.x) row[i] = __float2half(__half2float(row[i]) * inv);
+    }
+}
+
 // C[m][n] = (sum_k A[m][k] * V[k][n]) * inv[m]: the PV product with the 72-wide head packed exactly
-__global__ void __launch_bounds__(288) k_pv72(const float* __restrict__ A, int lda, const float* __restrict__ B,
+template <typename AT = float>
+__global__ void __launch_bounds__(288) k_pv72(const AT* __restrict__ A, int lda, const float* __restrict__ B,
                                               int ldb, float* __restrict__ C, int ldc, const float* __restrict__ inv,
                                               int M, int N, int K, int za = 0, int zb = 0, int zc = 0,
                                               int lza = 0) {
@@ -288,8 +346,26 @@ __global__ void __launch_bounds__(288) k_pv72(const float* __restrict__ A, int l
         x = make_float4(0.f, 0.f, 0.f, 0.f);
         y = x;
         if (tid < 256 && m0 + a_row < M) {
-            if (k0 + a_k + 3 < K) x = *(const float4*)(A + (size_t)(m0 + a_row) * lda + k0 + a_k);
-            if (k0 + a_k + 7 < K) y = *(const float4*)(A + (size_t)(m0 + a_row) * lda + k0 + a_k + 4);
+            const AT* ar = A + (size_t)(m0 + a_row) * lda + k0 + a_k;
+            if constexpr (std::is_same<AT, __half>::value) {
+                if (k0 + a_k + 7 < K) {
+                    const __half2* h = reinterpret_cast<const __half2*>(ar);
+                    const float2 f0 = __half22float2(h[0]);
+                    const float2 f1 = __half22float2(h[1]);
+                    const float2 f2 = __half22float2(h[2]);
+                    const float2 f3 = __half22float2(h[3]);
+                    x = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    y = make_float4(f2.x, f2.y, f3.x, f3.y);
+                } else {
+                    float v[8] = {};
+                    for (int q = 0; q < 8; ++q) if (k0 + a_k + q < K) v[q] = __half2float(ar[q]);
+                    x = make_float4(v[0], v[1], v[2], v[3]);
+                    y = make_float4(v[4], v[5], v[6], v[7]);
+                }
+            } else {
+                if (k0 + a_k + 3 < K) x = *(const float4*)ar;
+                if (k0 + a_k + 7 < K) y = *(const float4*)(ar + 4);
+            }
         }
     };
     auto ldB = [&](int k0, float& x0, float& x1, float& x2, float& x3) {
@@ -360,9 +436,9 @@ __global__ void __launch_bounds__(288) k_pv72(const float* __restrict__ A, int l
 
 // Same 128x64x16 tiles as k_gemm_nt, but the next tile's global loads are issued into registers before the
 // current tile is consumed: the LDS/global latency overlaps the FMAs instead of stalling at __syncthreads.
-template <typename WT>
-__global__ void __launch_bounds__(256) k_gemm_q(const float* __restrict__ A, int lda, const WT* __restrict__ W,
-                                                int ldw, const float* __restrict__ bias, float* __restrict__ C,
+template <typename WT, typename CT = float>
+__global__ void __launch_bounds__(256, 3) k_gemm_q(const float* __restrict__ A, int lda, const WT* __restrict__ W,
+                                                int ldw, const float* __restrict__ bias, CT* __restrict__ C,
                                                 int ldc, int M, int N, int K, int act, int za = 0, int zb = 0,
                                                 int zc = 0) {
     constexpr int BM = 128, BN = 64, BK = 16;
@@ -445,7 +521,8 @@ __global__ void __launch_bounds__(256) k_gemm_q(const float* __restrict__ A, int
             if (n >= N) continue;
             float v = acc[i][j] + (bias ? bias[n] : 0.f);
             if (act == 1) v = 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
-            C[(size_t)m * ldc + n] = v;
+            if constexpr (std::is_same<CT, __half>::value) C[(size_t)m * ldc + n] = __float2half(v);
+            else C[(size_t)m * ldc + n] = v;
         }
     }
 }
@@ -615,6 +692,8 @@ struct Vision::Impl {
     size_t img_cap = 0;
     float* d_sc = nullptr;
     size_t sc_cap = 0;
+    __half* d_sch = nullptr;
+    size_t sch_cap = 0;
     float* d_linv = nullptr;
     size_t linv_cap = 0;
     int *d_xs = nullptr, *d_ys = nullptr;
@@ -744,7 +823,7 @@ Vision::~Vision() {
     if (I.st) cudaStreamDestroy(I.st);
 #define VF(p) if (I.p) cudaFree(I.p)
     VF(dW); VF(dWf); VF(dB); VF(d_pat); VF(d_act); VF(d_qkv); VF(d_up); VF(d_tmp); VF(d_att); VF(d_out);
-    VF(d_pos); VF(d_img); VF(d_xs); VF(d_ys); VF(d_sc); VF(d_linv);
+    VF(d_pos); VF(d_img); VF(d_xs); VF(d_ys); VF(d_sc); VF(d_sch); VF(d_linv);
 #undef VF
 }
 
@@ -859,14 +938,22 @@ void Vision::encode(const float* planar, int nx, int ny, float* rows) {
     const dim3 rope_gr(n_pos, N_HEAD);
     // full attention: S_h = Q_h K_h^T (tiled gemm), softmax per row, O_h = S_h V_h; the 16 heads are the grid z
     // query block: keeps the score buffer near 192 MB whatever the image size
-    int qb = std::min(n_pos, 1280);
-    while (qb > 128 && (size_t)N_HEAD * qb * n_pos * 4 > (192u << 20)) qb = (qb / 2 + 127) / 128 * 128;
+    const bool half_sc = env_int("SOLO_VSCORE_HALF", 1) && vq;
+    int qb = std::min(n_pos, half_sc ? 2560 : 1280);
+    while (qb > 128 && (size_t)N_HEAD * qb * n_pos * (half_sc ? 2 : 4) > (192u << 20))
+        qb = (qb / 2 + 127) / 128 * 128;
     if (!I.d_linv || I.linv_cap < (size_t)N_HEAD * qb) {
         if (I.d_linv) cudaFree(I.d_linv);
         I.linv_cap = (size_t)N_HEAD * qb;
         CK(cudaMalloc(&I.d_linv, I.linv_cap * 4));
     }
-    if (!I.d_sc || I.sc_cap < (size_t)N_HEAD * qb * n_pos) {
+    if (half_sc) {
+        if (!I.d_sch || I.sch_cap < (size_t)N_HEAD * qb * n_pos) {
+            if (I.d_sch) cudaFree(I.d_sch);
+            I.sch_cap = (size_t)N_HEAD * qb * n_pos;
+            CK(cudaMalloc(&I.d_sch, I.sch_cap * 2));
+        }
+    } else if (!I.d_sc || I.sc_cap < (size_t)N_HEAD * qb * n_pos) {
         if (I.d_sc) cudaFree(I.d_sc);
         I.sc_cap = (size_t)N_HEAD * qb * n_pos;
         CK(cudaMalloc(&I.d_sc, I.sc_cap * 4));
@@ -888,9 +975,15 @@ void Vision::encode(const float* planar, int nx, int ny, float* rows) {
             t0(5);
             if (vq) {
                 const dim3 gs((n_pos + 63) / 64, (nq + 127) / 128, N_HEAD);
-                k_gemm_q<float><<<gs, t16, 0, I.st>>>(I.d_qkv + (size_t)q0 * 3 * N_EMBD, 3 * N_EMBD, I.d_qkv + N_EMBD,
-                                                      3 * N_EMBD, nullptr, I.d_sc, n_pos, nq, n_pos, D_HEAD, 0,
-                                                      D_HEAD, D_HEAD, qb * n_pos);
+                if (half_sc)
+                    k_gemm_q<float, __half><<<gs, t16, 0, I.st>>>(I.d_qkv + (size_t)q0 * 3 * N_EMBD, 3 * N_EMBD,
+                                                                  I.d_qkv + N_EMBD, 3 * N_EMBD, nullptr, I.d_sch,
+                                                                  n_pos, nq, n_pos, D_HEAD, 0, D_HEAD, D_HEAD,
+                                                                  qb * n_pos);
+                else
+                    k_gemm_q<float><<<gs, t16, 0, I.st>>>(I.d_qkv + (size_t)q0 * 3 * N_EMBD, 3 * N_EMBD, I.d_qkv + N_EMBD,
+                                                          3 * N_EMBD, nullptr, I.d_sc, n_pos, nq, n_pos, D_HEAD, 0,
+                                                          D_HEAD, D_HEAD, qb * n_pos);
             } else if (vbn == 64) {
                 const dim3 gs((n_pos + 63) / 64, (nq + 127) / 128, N_HEAD);
                 k_gemm_nt<float, 16, 4><<<gs, t16, 0, I.st>>>(I.d_qkv + (size_t)q0 * 3 * N_EMBD, 3 * N_EMBD,
@@ -904,15 +997,23 @@ void Vision::encode(const float* planar, int nx, int ny, float* rows) {
             }
             t1(5);
             t0(6);
-            k_softmax_rows<<<nq * N_HEAD, 256, 0, I.st>>>(I.d_sc, nq, n_pos, ascale, I.d_linv, N_HEAD, qb);
+            if (half_sc)
+                k_softmax_rows_cache_h<<<nq * N_HEAD, 256, 0, I.st>>>(I.d_sch, nq, n_pos, ascale, I.d_linv, N_HEAD, qb);
+            else
+                k_softmax_rows<<<nq * N_HEAD, 256, 0, I.st>>>(I.d_sc, nq, n_pos, ascale, I.d_linv, N_HEAD, qb);
             t1(6);
             t0(7);
             const dim3 go(1, (nq + 127) / 128, N_HEAD);
-            if (vpv) {
+            if (half_sc) {
                 const dim3 t18(18, 16);
-                k_pv72<<<go, t18, 0, I.st>>>(I.d_sc, n_pos, I.d_qkv + 2 * N_EMBD, 3 * N_EMBD,
-                                             I.d_att + (size_t)q0 * N_EMBD, N_EMBD, I.d_linv, nq, D_HEAD, n_pos,
-                                             qb * n_pos, D_HEAD, D_HEAD, qb);
+                k_pv72<__half><<<go, t18, 0, I.st>>>(I.d_sch, n_pos, I.d_qkv + 2 * N_EMBD, 3 * N_EMBD,
+                                                     I.d_att + (size_t)q0 * N_EMBD, N_EMBD, I.d_linv, nq, D_HEAD, n_pos,
+                                                     qb * n_pos, D_HEAD, D_HEAD, qb);
+            } else if (vpv) {
+                const dim3 t18(18, 16);
+                k_pv72<float><<<go, t18, 0, I.st>>>(I.d_sc, n_pos, I.d_qkv + 2 * N_EMBD, 3 * N_EMBD,
+                                                    I.d_att + (size_t)q0 * N_EMBD, N_EMBD, I.d_linv, nq, D_HEAD, n_pos,
+                                                    qb * n_pos, D_HEAD, D_HEAD, qb);
             } else {
                 k_gemm_nn<16><<<go, t16, 0, I.st>>>(I.d_sc, n_pos, I.d_qkv + 2 * N_EMBD, 3 * N_EMBD,
                                                     I.d_att + (size_t)q0 * N_EMBD, N_EMBD, nq, D_HEAD, n_pos,
