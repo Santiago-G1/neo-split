@@ -9,6 +9,7 @@ decoded text can contain), so a call starts only where the model produced the to
 A call counts if it is complete, follows the format, names a tool of the request and does not stand inside a code block or
 inline code. Everything else comes back as the text it is."""
 import json
+import os
 import re
 import threading
 import uuid
@@ -53,6 +54,10 @@ class PromptEncoder:
         self.special = special
         self.tok = plain_tokenizer
         self.find = re.compile("|".join(re.escape(t) for t in sorted(special, key=len, reverse=True)))
+        self.cache = OrderedDict()
+        self.cache_tokens = 0
+        self.cache_max = int(os.environ.get("SOLO_PROMPT_CACHE_TOKENS", "400000")) if os.environ.get("SOLO_PROMPT_CACHE", "1") != "0" else 0
+        self.cache_lock = threading.Lock()
 
     def __call__(self, text):
         ids, pos = [], 0
@@ -64,8 +69,28 @@ class PromptEncoder:
         return ids
 
     def _plain(self, s, ids):
-        if s:
-            ids += self.tok.encode(s.replace(GUARD, ""), add_special_tokens=False).ids
+        if not s:
+            return
+        s = s.replace(GUARD, "")
+        if not s:
+            return
+        if self.cache_max > 0:
+            with self.cache_lock:
+                hit = self.cache.get(s)
+                if hit is not None:
+                    self.cache.move_to_end(s)
+                    ids.extend(hit)
+                    return
+        toks = self.tok.encode(s, add_special_tokens=False).ids
+        ids.extend(toks)
+        if self.cache_max > 0 and len(toks) <= self.cache_max:
+            with self.cache_lock:
+                if s not in self.cache:
+                    self.cache[s] = toks
+                    self.cache_tokens += len(toks)
+                    while self.cache_tokens > self.cache_max and self.cache:
+                        _, old = self.cache.popitem(last=False)
+                        self.cache_tokens -= len(old)
 
 
 class ToolError(ValueError):
