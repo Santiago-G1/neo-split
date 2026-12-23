@@ -1559,7 +1559,7 @@ __global__ void __launch_bounds__(SGW * 32) k_moe_down_v(const uint8_t* __restri
     }
 }
 
-// Slot-streamed down kernel for Q4_K: one R-row tile per unit, one expert slot staged at a time.
+// Slot-streamed down kernel for Q4_K/IQ4_XS: one R-row tile per unit, one expert slot staged at a time.
 // The next slot's rows are loaded while the current slot's rows are dotted, so registers/shared stay small;
 // the per-row reduction order is the old kernel's (slot order, dot over both super-blocks, then warp_sum).
 template <int TD, int R>
@@ -2757,7 +2757,7 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
             return;
         }
     }
-    if constexpr (TD == T_Q4_K) {
+    if constexpr (TD == T_Q4_K || TD == T_IQ4_XS) {
         if (d.row_bytes == (size_t)(2 * sb_bytes<TD>())) {
             static const int rsel = env_int("SOLO_MOE_R", 1);
             static const int bcap = env_int("SOLO_MOE_DN_BLOCKS", 256);
@@ -3027,7 +3027,7 @@ void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float
 }
 void moe_down(const DW& d, const float* h, const int* ids, const float* w, float* y, int T, int n_used,
               cudaStream_t st, bool accum) {
-    if (accum && d.type != T_Q4_K) throw std::runtime_error("moe_down: accumulate only for Q4_K");
+    if (accum && d.type != T_Q4_K && d.type != T_IQ4_XS) throw std::runtime_error("moe_down: accumulate only for Q4_K/IQ4_XS");
     switch (d.type) {
         case T_2XXL: return launch_xf_dn<T_2XXL>(d, h, ids, w, y, T, n_used, st);
         case T_2XSL: return launch_xf_dn<T_2XSL>(d, h, ids, w, y, T, n_used, st);

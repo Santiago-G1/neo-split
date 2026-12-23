@@ -8,6 +8,7 @@ namespace solo {
 enum QType : uint32_t {
     T_F32 = 0,
     T_F16 = 1,
+    T_Q4_0 = 2,
     T_Q8_0 = 8,
     T_Q4_K = 12,
     T_Q5_K = 13,
@@ -50,7 +51,7 @@ struct QInfo {
 
 inline bool qtype_known(uint32_t t) {
     switch (t) {
-        case T_F32: case T_F16: case T_BF16: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
+        case T_F32: case T_F16: case T_Q4_0: case T_BF16: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
         case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S: case T_IQ4_XS: case T_IQ4_NL: case T_IQ1_M:
             return true;
         default:
@@ -62,6 +63,7 @@ inline QInfo qinfo(uint32_t t) {
     switch (t) {
         case T_F32: return {1, 4, "F32"};
         case T_F16: return {1, 2, "F16"};
+        case T_Q4_0: return {32, 18, "Q4_0"};
         case T_BF16: return {1, 2, "BF16"};
         case T_Q8_0: return {32, 34, "Q8_0"};
         case T_Q4_K: return {256, 144, "Q4_K"};
