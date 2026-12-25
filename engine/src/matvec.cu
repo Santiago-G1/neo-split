@@ -803,6 +803,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         case T_F32: F<T_F32>(__VA_ARGS__); break;                                                \
         case T_F16: F<T_F16>(__VA_ARGS__); break;                                                \
         case T_BF16: F<T_BF16>(__VA_ARGS__); break;                                              \
+        case T_Q4_0: F<T_Q4_0>(__VA_ARGS__); break;                                              \
         case T_Q8_0: F<T_Q8_0>(__VA_ARGS__); break;                                              \
         case T_Q4_K: F<T_Q4_K>(__VA_ARGS__); break;                                              \
         case T_Q5_K: F<T_Q5_K>(__VA_ARGS__); break;                                              \

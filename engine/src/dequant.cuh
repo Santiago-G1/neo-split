@@ -23,6 +23,7 @@ template <int T> struct QT;  // compile-time block size and bytes
 template <> struct QT<T_F32> { static constexpr int BLK = 1, BYTES = 4; };
 template <> struct QT<T_F16> { static constexpr int BLK = 1, BYTES = 2; };
 template <> struct QT<T_BF16> { static constexpr int BLK = 1, BYTES = 2; };
+template <> struct QT<T_Q4_0> { static constexpr int BLK = 32, BYTES = 18; };
 template <> struct QT<T_Q8_0> { static constexpr int BLK = 32, BYTES = 34; };
 template <> struct QT<T_Q4_K> { static constexpr int BLK = 256, BYTES = 144; };
 template <> struct QT<T_Q5_K> { static constexpr int BLK = 256, BYTES = 176; };
@@ -80,6 +81,16 @@ template <> __device__ __forceinline__ void dq8<T_BF16>(const uint8_t* __restric
         v[2 * i] = __uint_as_float(w[i] << 16);
         v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
     }
+}
+
+template <> __device__ __forceinline__ void dq8<T_Q4_0>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
+    const block_q4_0* b = (const block_q4_0*)row + sb * 8 + j / 4;
+    const float d = __half2float(b->d);
+    const int off = (j % 4) * 8;
+    const bool hi = off >= 16;
+    const uint8_t* q = b->qs + (off & 15);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = (float)((hi ? (q[i] >> 4) : (q[i] & 0xF)) - 8) * d;
 }
 
 template <> __device__ __forceinline__ void dq8<T_Q8_0>(const uint8_t* __restrict__ row, int sb, int j, float* v) {

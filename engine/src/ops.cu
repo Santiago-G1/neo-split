@@ -2795,6 +2795,7 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
     switch (t) {                                                                                 \
         case T_F32: F<T_F32>(__VA_ARGS__); break;                                                \
         case T_BF16: F<T_BF16>(__VA_ARGS__); break;                                              \
+        case T_Q4_0: F<T_Q4_0>(__VA_ARGS__); break;                                              \
         case T_Q8_0: F<T_Q8_0>(__VA_ARGS__); break;                                              \
         case T_Q8L: F<T_Q8L>(__VA_ARGS__); break;                                                \
         case T_Q4_K: F<T_Q4_K>(__VA_ARGS__); break;                                              \
@@ -2812,6 +2813,7 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
 
 #define SOLO_QTYPE_SWITCH(t, F, ...)                                                             \
     switch (t) {                                                                                 \
+        case T_Q4_0: F<T_Q4_0>(__VA_ARGS__); break;                                              \
         case T_Q8_0: F<T_Q8_0>(__VA_ARGS__); break;                                              \
         case T_Q8L: F<T_Q8L>(__VA_ARGS__); break;                                                \
         case T_Q4_K: F<T_Q4_K>(__VA_ARGS__); break;                                              \

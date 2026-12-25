@@ -427,8 +427,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         fprintf(stderr, "solo: %zu matrices (%.2f GB) in lane-sliced layouts, rows checked (%.1f s)\n", ls_t.size(),
                 nb / 1e9, now_s() - t0);
     }
-    // Q8L (ls.cuh): the small Q8_0 matrices of the hc mixers and the shared expert, each super-block's scales moved
-    // behind its quants so lanes read 8-byte-aligned quants; same values (rows checked)
+    // Q8L (ls.cuh): Q8_0 matrices (hc mixers, shared expert, dense attention/gate/PLE/head), each super-block's
+    // scales moved behind its quants so lanes read 8-byte-aligned quants; same values (rows checked)
     if (env_int("SOLO_Q8L", 1)) {
         const double t0 = now_s();
         size_t nb = 0, nm = 0;
@@ -436,6 +436,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             const size_t n = strlen(b);
             return a.size() >= n && a.compare(a.size() - n, n, b) == 0;
         };
+        static const int q8l_extra = env_int("SOLO_Q8L_EXTRA", 1);
+        static const int q8l_out = env_int("SOLO_Q8L_OUT", 1);
         for (auto& kv : dev) {
             const std::string& n = kv.first;
             const GTensor& t = G.need(n);
@@ -443,7 +445,10 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
                               ends(n, ".hc_ffn_up.weight") || ends(n, "_shexp.weight") ||
                               ends(n, ".ssm_out.weight") || ends(n, ".attn_q.weight") ||
                               ends(n, ".attn_output.weight") || ends(n, ".attn_k.weight") ||
-                              ends(n, ".attn_v.weight");
+                              ends(n, ".attn_v.weight") ||
+                              (q8l_extra && (ends(n, ".attn_qkv_gate.weight") || ends(n, ".ple_key.weight") ||
+                                             ends(n, ".ple_value.weight"))) ||
+                              (q8l_out && n == "output.weight");
             if (!cand || t.type != T_Q8_0 || t.ne[0] % 256 || t.ne[2] != 1) continue;
             ls_t[n] = ls_repack(t.type, (uint8_t*)kv.second, t.ne[0], t.ne[1], im->st);
             nb += t.nbytes;
@@ -1151,7 +1156,8 @@ static std::vector<StatePart> state_parts(const Model& m) {
     Model::Impl& I = *m.im;
     const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
     size_t n_recr = 0, n_attn = 0;
-    for (int i = m.stage_begin; i < m.stage_end; ++i) (m.layers[i].recr ? n_recr : n_attn)++;
+    const int il_end = m.opt.load_mtp ? (int)m.layers.size() : m.stage_end;  // include the MTP attention block in its stage state
+    for (int i = m.stage_begin; i < il_end; ++i) (m.layers[i].recr ? n_recr : n_attn)++;
     return {{I.conv_state, n_recr * 3 * C * 4},
             {I.ssm_state, n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state * 4},
             {I.ple_hist, (size_t)(hp.ple_kernel - 1) * hp.ple_ngram * hp.hc * hp.n_embd * 4},
@@ -1891,7 +1897,8 @@ bool Model::kv_streaming() const { return im->ks.on; }
 size_t Model::kv_token_bytes() const {
     const int rb = hp.n_kv * (int)im->kv_row_bytes;
     int na = 0;
-    for (int il = stage_begin; il < stage_end; ++il) if (!layers[il].recr) ++na;
+    const int il_end = opt.load_mtp ? (int)layers.size() : stage_end;
+    for (int il = stage_begin; il < il_end; ++il) if (!layers[il].recr) ++na;
     return (size_t)na * 2 * (size_t)rb;
 }
 
@@ -1901,7 +1908,8 @@ void Model::kv_save_rows(int pos0, int n, void* host) {
     if (im->vmm) im->vmm->ensure(im->cur_slot, (size_t)pos0 + n);
     const size_t rb = (size_t)hp.n_kv * im->kv_row_bytes, len = (size_t)n * rb;
     uint8_t* out = (uint8_t*)host;
-    for (int il = stage_begin; il < stage_end; ++il) {
+    const int il_end = opt.load_mtp ? (int)layers.size() : stage_end;
+    for (int il = stage_begin; il < il_end; ++il) {
         if (layers[il].recr) continue;
         KVView kv = kv_base(layers[il].attn_index);
         CK(cudaMemcpyAsync(out, (uint8_t*)kv.k + (size_t)pos0 * rb, len, cudaMemcpyDeviceToHost, im->st));
@@ -1918,12 +1926,57 @@ void Model::kv_load_rows(int pos0, int n, const void* host) {
     if (im->vmm) im->vmm->ensure(im->cur_slot, (size_t)pos0 + n);
     const size_t rb = (size_t)hp.n_kv * im->kv_row_bytes, len = (size_t)n * rb;
     const uint8_t* in = (const uint8_t*)host;
-    for (int il = stage_begin; il < stage_end; ++il) {
+    const int il_end = opt.load_mtp ? (int)layers.size() : stage_end;
+    for (int il = stage_begin; il < il_end; ++il) {
         if (layers[il].recr) continue;
         KVView kv = kv_base(layers[il].attn_index);
         CK(cudaMemcpyAsync((uint8_t*)kv.k + (size_t)pos0 * rb, in, len, cudaMemcpyHostToDevice, im->st));
         in += len;
         CK(cudaMemcpyAsync((uint8_t*)kv.v + (size_t)pos0 * rb, in, len, cudaMemcpyHostToDevice, im->st));
+        in += len;
+    }
+    CK(cudaStreamSynchronize(im->st));
+}
+
+size_t Model::idx_block_bytes() const {
+    int na = 0;
+    const int il_end = opt.load_mtp ? (int)layers.size() : stage_end;
+    for (int il = stage_begin; il < il_end; ++il) if (!layers[il].recr) ++na;
+    return (size_t)na * hp.idx_dim * 4;
+}
+
+// The pooled indexer keys are [layer][block][idx_dim] fp32, where block b holds the key of 4 tokens.
+void Model::idx_save_blocks(int b0, int b1, void* host) {
+    if (im->ks.on) throw std::runtime_error("idx_save_blocks: K/V streaming is not supported");
+    const size_t nvmax = (size_t)opt.max_ctx / 4 + 1;
+    if (b0 < 0 || b1 < b0 || (size_t)b1 > nvmax) throw std::runtime_error("idx_save_blocks: range out of context");
+    if (im->vmm) im->vmm->ensure(im->cur_slot, (size_t)b1 * 4);
+    const size_t blk = (size_t)hp.idx_dim * 4, len = (size_t)(b1 - b0) * blk;
+    uint8_t* out = (uint8_t*)host;
+    const int il_end = opt.load_mtp ? (int)layers.size() : stage_end;
+    for (int il = stage_begin; il < il_end; ++il) {
+        if (layers[il].recr) continue;
+        const size_t ai = (size_t)layers[il].attn_index;
+        const uint8_t* src = (const uint8_t*)(im->pk + ai * nvmax * hp.idx_dim);
+        CK(cudaMemcpyAsync(out, src + (size_t)b0 * blk, len, cudaMemcpyDeviceToHost, im->st));
+        out += len;
+    }
+    CK(cudaStreamSynchronize(im->st));
+}
+
+void Model::idx_load_blocks(int b0, int b1, const void* host) {
+    if (im->ks.on) throw std::runtime_error("idx_load_blocks: K/V streaming is not supported");
+    const size_t nvmax = (size_t)opt.max_ctx / 4 + 1;
+    if (b0 < 0 || b1 < b0 || (size_t)b1 > nvmax) throw std::runtime_error("idx_load_blocks: range out of context");
+    if (im->vmm) im->vmm->ensure(im->cur_slot, (size_t)b1 * 4);
+    const size_t blk = (size_t)hp.idx_dim * 4, len = (size_t)(b1 - b0) * blk;
+    const uint8_t* in = (const uint8_t*)host;
+    const int il_end = opt.load_mtp ? (int)layers.size() : stage_end;
+    for (int il = stage_begin; il < il_end; ++il) {
+        if (layers[il].recr) continue;
+        const size_t ai = (size_t)layers[il].attn_index;
+        uint8_t* dst = (uint8_t*)(im->pk + ai * nvmax * hp.idx_dim);
+        CK(cudaMemcpyAsync(dst + (size_t)b0 * blk, in, len, cudaMemcpyHostToDevice, im->st));
         in += len;
     }
     CK(cudaStreamSynchronize(im->st));

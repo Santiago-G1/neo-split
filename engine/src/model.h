@@ -147,6 +147,10 @@ public:
     size_t kv_token_bytes() const;  // K+V bytes of one token across this stage's attention layers
     void kv_save_rows(int pos0, int n, void* host);       // copy K/V rows [pos0, pos0+n) for prompt snapshots
     void kv_load_rows(int pos0, int n, const void* host);
+    // pooled indexer keys of one 4-token block across the stage's attention layers (including the MTP block)
+    size_t idx_block_bytes() const;
+    void idx_save_blocks(int b0, int b1, void* host);
+    void idx_load_blocks(int b0, int b1, const void* host);
     // The store this model uses. With ModelOptions::store it is the shared one; the sizes are checked here, so that a
     // model never hands pages to a store that would hand them to another model of a different size.
     std::shared_ptr<SlabStore> store;

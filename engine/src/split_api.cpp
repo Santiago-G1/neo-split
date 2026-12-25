@@ -69,11 +69,14 @@ struct SplitShared {
 };
 
 struct KVChunk { int pos; std::shared_ptr<std::vector<uint8_t>> buf; size_t off = 0, len = 0; };
+struct PKChunk { int b; std::shared_ptr<std::vector<uint8_t>> buf; size_t off = 0, len = 0; };
 struct SnapKV {
     std::vector<uint8_t> valid;  // one bit per context position: row still valid in the device K/V cache
     std::vector<KVChunk> chunks; // host copies of rows overwritten since the snapshot was saved
+    std::vector<uint8_t> valid_pk;  // one bit per complete 4-token block whose pooled indexer key is still valid
+    std::vector<PKChunk> pk_chunks; // host copies of complete indexer-key blocks overwritten since the snapshot
     size_t bytes = 0;
-    void drop() { valid.clear(); chunks.clear(); bytes = 0; }
+    void drop() { valid.clear(); chunks.clear(); valid_pk.clear(); pk_chunks.clear(); bytes = 0; }
 };
 
 static inline bool kv_bit(const std::vector<uint8_t>& v, size_t p) {
@@ -603,9 +606,50 @@ static void kv_make_room(SplitCtx* c, bool stage_a, size_t need, int keep_slot, 
 
 // Before a stage writes K/V rows [pos0, pos0+n), copy rows that live snapshots still need into their host backups.
 static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1);
+
+// Blocks b with completion token 4b+3 in [b0,b1) are overwritten by an indexer update. Complete blocks of a snapshot
+// (4b+3 < snap_pos) keep their pooled keys; an open tail block is covered by the raw ring in the snapshot state.
+static void pk_before_write_blocks(SplitCtx* c, bool stage_a, int b0, int b1, int protect_slot = -1) {
+    if (!c->snap_kv || c->snap_n <= 0 || b1 <= b0) return;
+    Model* m = stage_a ? c->a : c->b;
+    const size_t pb = m->idx_block_bytes();
+    if (!pb) return;
+    auto& kvs = stage_a ? c->kv_a : c->kv_b;
+    for (int i = 0; i < c->snap_n; ++i) {
+        if (i == protect_slot) continue;
+        if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
+        const size_t sp = c->snap_pos[i];
+        if (sp == (size_t)-1) continue;
+        const int nb = (int)(sp / 4);  // complete 4-token blocks in the snapshot
+        const int lo = std::max(0, b0), hi = std::min(b1, nb);
+        if (lo >= hi) continue;
+        SnapKV& kv = kvs[i];
+        if (kv.valid_pk.size() < ((size_t)c->kv_bits / 4 + 1 + 7) / 8) kv.valid_pk.assign(((size_t)c->kv_bits / 4 + 1 + 7) / 8, 0);
+        int b = lo;
+        while (b < hi) {
+            if (!kv_bit(kv.valid_pk, (size_t)b)) { ++b; continue; }
+            int r = b + 1;
+            while (r < hi && kv_bit(kv.valid_pk, (size_t)r)) ++r;
+            const size_t add = (size_t)(r - b) * pb;
+            kv_make_room(c, stage_a, add, i, protect_slot);
+            if (kv_stage_used(c, stage_a) + add > c->kv_budget) { kv_mark_dead(c, stage_a, i); break; }
+            auto buf = std::make_shared<std::vector<uint8_t>>(add);
+            m->idx_save_blocks(b, r, buf->data());
+            kv.pk_chunks.push_back({b, buf, 0, add});
+            kv.bytes += add;
+            for (int q = b; q < r; ++q) kv_set_bit(kv.valid_pk, (size_t)q, false);
+            b = r;
+        }
+    }
+}
+
 static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1) {
     if (!c->snap_kv || c->snap_n <= 0 || n <= 0 || pos0 < 0) return;
     if (c->snap_max <= (size_t)pos0) return;  // no live snapshot needs rows from pos0 on
+    // Pooled indexer keys: idx_pool writes block b when token 4b+3 is seen, so [pos0, pos0+n) completes blocks
+    // [pos0/4, (pos0+n)/4). Back them up before the write loses the snapshot's keys.
+    const int pb0 = pos0 / 4, pb1 = (pos0 + n) / 4;
+    if (pb1 > pb0) pk_before_write_blocks(c, stage_a, pb0, pb1, protect_slot);
     Model* m = stage_a ? c->a : c->b;
     auto& kvs = stage_a ? c->kv_a : c->kv_b;
     const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
@@ -724,7 +768,22 @@ static void kv_restore_impl(SplitCtx* c, bool stage_a, int slot) {
     const size_t sp = c->snap_pos[slot];
     if (kv.valid.size() < (c->kv_bits + 7) / 8) kv.valid.assign((c->kv_bits + 7) / 8, 0);
     for (size_t p = 0; p < sp; ++p) kv_set_bit(kv.valid, p, true);
+    const size_t pbytes = ((size_t)c->kv_bits / 4 + 1 + 7) / 8;
+    const size_t pb = m->idx_block_bytes();
+    if (pb) {
+        for (const PKChunk& ch : kv.pk_chunks) {
+            if (!ch.buf || ch.off > ch.buf->size() || ch.len > ch.buf->size() - ch.off) continue;
+            const int nb = (int)(ch.len / pb);
+            if (nb <= 0) continue;
+            pk_before_write_blocks(c, stage_a, ch.b, ch.b + nb, slot);
+            m->idx_load_blocks(ch.b, ch.b + nb, ch.buf->data() + ch.off);
+        }
+    }
+    if (kv.valid_pk.size() < pbytes) kv.valid_pk.assign(pbytes, 0);
+    const int nb = (int)(sp / 4);
+    for (int b = 0; b < nb; ++b) kv_set_bit(kv.valid_pk, (size_t)b, true);
     kv.chunks.clear();
+    kv.pk_chunks.clear();
     kv.bytes = 0;
 }
 
@@ -732,12 +791,16 @@ static void kv_save_snapshot_impl(SplitCtx* c, int slot, size_t n) {
     if (!c->snap_kv) return;
     if ((size_t)n > c->snap_max) c->snap_max = (size_t)n;
     const size_t bytes = (c->kv_bits + 7) / 8;
+    const size_t pbytes = ((size_t)c->kv_bits / 4 + 1 + 7) / 8;
     for (int st = 0; st < 2; ++st) {
         SnapKV& kv = (st == 0 ? c->kv_a : c->kv_b)[slot];
         kv.chunks.clear();
+        kv.pk_chunks.clear();
         kv.bytes = 0;
         kv.valid.assign(bytes, 0);
+        kv.valid_pk.assign(pbytes, 0);
         for (size_t p = 0; p < n; ++p) kv_set_bit(kv.valid, p, true);
+        for (size_t b = 0; b < n / 4; ++b) kv_set_bit(kv.valid_pk, b, true);
     }
     c->kv_ok[slot].store(1, std::memory_order_relaxed);
 }
@@ -935,7 +998,7 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
             c->snap_direct = c->sh->slots > 1;
             int slots = sn ? atoi(sn) : (c->snap_direct ? 8 : 32);  // multi-slot: fewer end snapshots, host state only
             if (slots > 64) slots = 64;
-            c->snap_n = (!se || atoi(se) != 0) && !c->mtp && slots > 0 ? slots : 0;
+            c->snap_n = (!se || atoi(se) != 0) && slots > 0 ? slots : 0;
             if (c->snap_n > 0) {
                 const size_t za = c->a->state_bytes(), zb = c->b->state_bytes();
                 c->snap_pos.assign(c->snap_n, (size_t)-1);
@@ -1079,7 +1142,7 @@ void* solo_split_open_sibling(void* h, int slot) {
             int snap_slots = sn ? atoi(sn) : 8;
             if (snap_slots > 64) snap_slots = 64;
             c->snap_direct = true;
-            c->snap_n = (!se || atoi(se) != 0) && !c->mtp && snap_slots > 0 ? snap_slots : 0;
+            c->snap_n = (!se || atoi(se) != 0) && snap_slots > 0 ? snap_slots : 0;
             if (c->snap_n > 0) {
                 const size_t za = c->a->state_bytes(), zb = c->b->state_bytes();
                 c->snap_pos.assign(c->snap_n, (size_t)-1);
@@ -1483,9 +1546,9 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 c->b->activate();
                 kv_before_write(c, false, it.pos, it.count);
                 c->b->forward_res(c->pbuf[it.slot], it.count, it.pos, nullptr, false);
+                if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk + (it.pos - n0), it.count, it.pos);
                 for (const auto& pr : periods)
                     if (pr.pos == it.pos + it.count) snap_save(c, false, pr.slot);
-                if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk + (it.pos - n0), it.count, it.pos);
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     freeq.push_back(it.slot);
