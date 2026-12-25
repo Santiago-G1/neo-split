@@ -23,6 +23,8 @@ Environment=SOLO_SPLIT_PIPE=0
 Environment=SOLO_SPLIT_LOOKUP=0
 Environment=SOLO_SPLIT_MTP=1
 Environment=SOLO_DRAFT_VOCAB=131072
+Environment=SOLO_ATTN_CELLS=96
+Environment=SOLO_MV_R=2
 ExecStart=/root/neo/venv/bin/python server/solo_server.py /var/lib/llama/models/unbound-qwen4/Qwen4-35B-A3B-Unbound-IQ4_XS-hybrid-00001-of-00002.gguf --host 0.0.0.0 --port 8080 --ctx 491520 --batch 2048 --layer-split 20 --workers 2 --no-mtp --no-lookup --no-key-on-network --reasoning-effort high
 Restart=on-failure
 RestartSec=15
