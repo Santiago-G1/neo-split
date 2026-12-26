@@ -549,6 +549,13 @@ __global__ void __launch_bounds__(128) k_ls_mvw(const uint8_t* __restrict__ W, s
         for (int r = 0; r < R; ++r)
 #pragma unroll
             for (int cc = 0; cc < NC; ++cc) acc[r][cc] = 0.f;
+        // The activation scale belongs to the lane's 256-value super-block; the eight g8 groups of the lane
+        // stay inside it, so load it once per unit instead of once per g8.
+        float xi0[NC];
+        if constexpr (HX == 1) {
+#pragma unroll
+            for (int cc = 0; cc < NC; ++cc) xi0[cc] = __ldg(xaux + cc * nsb + c * 8 + lane / 4);
+        }
         const int off0 = c * 2048 + lane * 64;
 #pragma unroll
         for (int g8 = 0; g8 < 8; ++g8) {
@@ -587,7 +594,7 @@ __global__ void __launch_bounds__(128) k_ls_mvw(const uint8_t* __restrict__ W, s
                     xh[cc][1] = u2h2(v.y);
                     xh[cc][2] = u2h2(v.z);
                     xh[cc][3] = u2h2(v.w);
-                    xi[cc] = __ldg(xaux + cc * nsb + off / 256);
+                    xi[cc] = xi0[cc];
                     xs8[cc] = (T == T_Q4L || T == T_Q5L) ? __ldg(xaux + NC * nsb + (size_t)cc * (K / 8) + c * 256 + g8 * 32 + lane) : 0.f;
                 }
 #pragma unroll
@@ -665,6 +672,24 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             dim3 g8((unsigned)std::min<long>((u8 + 3) / 4, 4L * LS_BLOCKS));
             k_ls_mvw<T, 5, 8, 1><<<g8, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y,
                                                      ldy, mode, S.part, S.mv_xauxl, cnt);
+        } else if (hx && T == T_Q6L && nc >= 2 && nc <= 4 && env_int("SOLO_HEAD_R8", 0) != 0) {
+            const bool r8 = nc == 4;
+            const int R = r8 ? 8 : 4;
+            const long u = ((nr + R - 1) / R) * nch;
+            dim3 g((unsigned)std::min<long>((u + 3) / 4, 4L * LS_BLOCKS));
+            if (r8) {
+                switch (nc) {
+                    case 2: k_ls_mvw<T, 2, 8, 1><<<g, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); break;
+                    case 3: k_ls_mvw<T, 3, 8, 1><<<g, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); break;
+                    default: k_ls_mvw<T, 4, 8, 1><<<g, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); break;
+                }
+            } else {
+                switch (nc) {
+                    case 2: k_ls_mvw<T, 2, 4, 1><<<g, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); break;
+                    case 3: k_ls_mvw<T, 3, 4, 1><<<g, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); break;
+                    default: k_ls_mvw<T, 4, 4, 1><<<g, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); break;
+                }
+            }
         } else {
 #define C(n) case n: if (hx) k_ls_mvw<T, n, 2, 1><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); \
                      else k_ls_mvw<T, n, 2, 0><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, ldy, mode, S.part, nullptr, cnt); break;
@@ -677,11 +702,101 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
                                                                                 (int)r0, mode);
 }
 
+
+// Q4_0 lane-sliced matvec (single column). The layout is made at load for the MTP draft head: two 32-value
+// Q4_0 blocks per lane, q nibbles reordered so eight consecutive weights live in one 32-bit word.
+__device__ __forceinline__ float q40_dot(const LSRow<T_Q4L>& s, uint32_t sc, const float* xs, const I4Tab& tb) {
+    const float d0 = __half2float(*(const __half*)&sc);
+    const float d1 = __half2float(*((const __half*)&sc + 1));
+    float acc = 0.f;
+#pragma unroll
+    for (int g8 = 0; g8 < 8; ++g8) {
+        float xv[1][8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) xv[0][k] = xs[g8 * 8 + k];
+        uint32_t w0, w1;
+        ls_g8<T_Q4L>(s, g8, tb, w0, w1);
+        float sq[1], sx[1];
+        qdot8<1>(w0, w1, MAGIC, xv, sq);
+        xsum8<1>(xv, sx);
+        acc += (g8 < 4 ? d0 : d1) * (sq[0] - 8.f * sx[0]);
+    }
+    return acc;
+}
+
+__global__ void __launch_bounds__(128) k_q40l_mv1(const uint8_t* __restrict__ W, size_t rb, int K, int r0, int nr,
+                                                 const float* __restrict__ x, float* __restrict__ y, int mode,
+                                                 float* __restrict__ part) {
+    const int lane = threadIdx.x & 31, nch = K / 2048;
+    const int gw = blockIdx.x * 4 + (threadIdx.x >> 5), nw = gridDim.x * 4;
+    const int c = gw % nch, stride = nw / nch;
+    float xs[64];
+    {
+        const float4* xp = (const float4*)(x + (size_t)c * 2048 + lane * 64);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float4 v = __ldg(xp + i);
+            xs[4 * i] = v.x; xs[4 * i + 1] = v.y; xs[4 * i + 2] = v.z; xs[4 * i + 3] = v.w;
+        }
+    }
+    int rr = gw / nch;
+    if (rr >= nr || gw >= stride * nch) return;
+    const uint8_t* Wc = W + (size_t)r0 * rb + (size_t)c * 1152;
+    const I4Tab tb = i4_tab();
+    LSRow<T_Q4L> s0, s1;
+    const auto load = [&](int r, LSRow<T_Q4L>& s, uint32_t& sc) {
+        const uint8_t* p = Wc + (size_t)r * rb;
+        const uint4 a = *(const uint4*)(p + lane * 16);
+        const uint4 b = *(const uint4*)(p + 512 + lane * 16);
+        s.q[0]=a.x; s.q[1]=a.y; s.q[2]=a.z; s.q[3]=a.w;
+        s.q[4]=b.x; s.q[5]=b.y; s.q[6]=b.z; s.q[7]=b.w;
+        sc = *(const uint32_t*)(p + 1024 + lane * 4);
+    };
+    uint32_t sc0 = 0, sc1 = 0;
+    load(rr, s0, sc0);
+    auto step = [&](const LSRow<T_Q4L>& cur, uint32_t sc, LSRow<T_Q4L>& nxt, uint32_t& nsc) {
+        const int nx = rr + stride;
+        if (nx < nr) load(nx, nxt, nsc);
+        float v = q40_dot(cur, sc, xs, tb);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) {
+            if (nch > 1) part[(size_t)c * nr + rr] = v;
+            else {
+                float* dst = y + r0 + rr;
+                *dst = mode ? *dst + v : v;
+            }
+        }
+        rr = nx;
+        return rr < nr;
+    };
+    while (step(s0, sc0, s1, sc1) && step(s1, sc1, s0, sc0)) {}
+}
+
 template <int T>
 void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int nc, int ldy, int mode,
                const int* ids, int Me, int xdiv,
                cudaStream_t st, int* p_out = nullptr) {
     Scratch& S = scratch();  // one thread-local lookup per call, not per use (see launch_ls)
+    if constexpr (T == T_Q40L) {
+        if (ids || p_out || nc != 1) throw std::runtime_error("Q40L matvec: single column only");
+        if (W.K % 2048) throw std::runtime_error("Q40L matvec: K must be a multiple of 2048");
+        const int nch = (int)(W.K / 2048);
+        if (nch > 1 && (size_t)nch * nr > S.part_n) {
+            if (S.part) gpu_free(S.part);
+            S.part_n = std::max((size_t)1 << 20, (size_t)nch * nr);
+            S.part = (float*)gpu_alloc(S.part_n * 4, "Q40L split-K sums");
+        }
+        const int blocks = env_int("SOLO_Q40L_BLOCKS", LS_BLOCKS);
+        const long units = (long)nr * nch;
+        dim3 grid((unsigned)std::min<long>((units + 3) / 4, blocks));
+        k_q40l_mv1<<<grid, 128, 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, x, y, mode, S.part);
+        CK(cudaGetLastError());
+        if (nch > 1)
+            k_reduce<<<dim3((unsigned)((nr + 255) / 256), 1), 256, 0, st>>>(S.part, nch, 1, (int)nr, y, ldy,
+                                                                           (int)r0, mode);
+        return;
+    }
     if constexpr (ls_type<T>()) {
         if (ids || p_out) throw std::runtime_error("ls matvec: no expert or partial-sum use");
         launch_ls<T>(W, r0, nr, x, y, nc, ldy, mode, st);
@@ -804,6 +919,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         case T_F16: F<T_F16>(__VA_ARGS__); break;                                                \
         case T_BF16: F<T_BF16>(__VA_ARGS__); break;                                              \
         case T_Q4_0: F<T_Q4_0>(__VA_ARGS__); break;                                              \
+        case T_Q40L: F<T_Q40L>(__VA_ARGS__); break;                                              \
         case T_Q8_0: F<T_Q8_0>(__VA_ARGS__); break;                                              \
         case T_Q4_K: F<T_Q4_K>(__VA_ARGS__); break;                                              \
         case T_Q5_K: F<T_Q5_K>(__VA_ARGS__); break;                                              \

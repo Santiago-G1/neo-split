@@ -48,6 +48,32 @@ struct SplitImg { size_t pos, n; };
 static constexpr int kHotB = 8;  // hot B-state snapshots per worker, mapped from free VMM pool pages
 static constexpr int kHotA = 8;  // hot A-state snapshots per worker
 
+// Content-addressed host copies of the A/B recurrent state. A buffer is allocated only when a hot GPU
+// stage must be materialized, and every live worker slot with the same prefix hash shares one buffer.
+struct SnapBuf {
+    uint8_t* data = nullptr;
+    size_t bytes = 0;
+    bool host_ok = true;
+};
+struct SnapKey {
+    uint64_t a, b;
+    uint8_t stage;
+    bool operator==(const SnapKey& o) const { return a == o.a && b == o.b && stage == o.stage; }
+};
+struct SnapKeyHash {
+    size_t operator()(const SnapKey& k) const {
+        uint64_t x = k.a ^ (k.b + 0x9E3779B97F4A7C15ull + (k.a << 6) + (k.a >> 2));
+        return (size_t)(x ^ ((uint64_t)k.stage * 0xC2B2AE3D27D4EB4Full));
+    }
+};
+struct SnapStats {
+    std::atomic<unsigned long long> saves{0}, save_hits{0}, save_misses{0}, hash_dups{0};
+    std::atomic<unsigned long long> materialize{0}, materialize_merges{0};
+    std::atomic<unsigned long long> allocs{0}, alloc_fails{0}, frees{0};
+    std::atomic<unsigned long long> bytes_live{0}, bytes_alloc_total{0}, bytes_free_total{0};
+    std::atomic<unsigned long long> live{0};  // live shared state identities (host-backed or hot-only)
+};
+
 struct SplitCtx;
 struct SplitShared {
     std::unique_ptr<Model> a, b;
@@ -55,6 +81,8 @@ struct SplitShared {
     std::shared_ptr<Vision> vis;
     int slots = 1;
     SplitCtx* handles[2] = {nullptr, nullptr};
+    std::unordered_map<SnapKey, std::weak_ptr<SnapBuf>, SnapKeyHash> snap_pool;
+    SnapStats snap_stats;
     // GPU1 state is slow to restore over PCIe Gen2 x4; each slot keeps a small LRU of B snapshot states in free VMM pages.
     uint8_t* b_stage[2][kHotB] = {};
     cudaStream_t b_copy[2] = {nullptr, nullptr};
@@ -147,10 +175,13 @@ struct SplitCtx {
     int snap_period_n = 0, snap_next_period = 0, snap_next_end = 0;
     bool snap_hash = true;
     bool snap_debug = false;
+    bool snap_dedup = false;        // share identical A/B state copies between slots
+    bool snap_dedup_debug = false;
     size_t snap_max = 0;  // upper bound of published snapshot positions (early-out for kv_before_write)
     std::vector<size_t> snap_pos;
     std::vector<uint8_t*> snap_a, snap_b;
     std::vector<uint8_t> snap_a_host_ok, snap_b_host_ok;  // host copy current (lazy when a hot stage exists)
+    std::vector<std::shared_ptr<SnapBuf>> snap_buf_a, snap_buf_b;  // direct/multi-slot: lazily allocated host states
     bool snap_host = false;  // snapshot state in pinned host RAM instead of VRAM
     bool snap_direct = false;  // multi-slot: host state without GPU staging, synchronous restore
     uint8_t* snap_host_a = nullptr;
@@ -166,6 +197,7 @@ struct SplitCtx {
     std::vector<Hash128> snap_h;
     std::vector<uint8_t> snap_img;
     std::vector<uint8_t> snap_periodic;
+    std::vector<uint8_t> snap_bad;  // direct path: state could not be backed after a host alloc failure
     std::vector<uint64_t> snap_ts;
     uint64_t snap_clock = 0;
     Hash128 seq_h;
@@ -190,6 +222,8 @@ struct SplitCtx {
     int mtp_max = 3;
     float mtp_gate = 0.7f;
     double macc_s = 6, macc_t = 10;
+    // Per-request MTP acceptance for choosing the Q5L draft head; reset on every prompt.
+    double q5_s = 6, q5_t = 10;
     std::unordered_map<uint64_t, std::vector<int>> idx3;
     int indexed = 0;
     long long n_steps = 0, n_drafted = 0, n_accepted = 0, n_emitted = 0;
@@ -413,6 +447,137 @@ static void pipe_rollback(SplitCtx* c) {
     }
 }
 
+static inline SnapKey snap_make_key(const Hash128& h, bool stage_a) {
+    return SnapKey{h.a, h.b, (uint8_t)(stage_a ? 0 : 1)};
+}
+
+static uint8_t* snap_host_data(SplitCtx* c, bool stage_a, int slot) {
+    if (c->snap_direct) {
+        const auto& v = stage_a ? c->snap_buf_a : c->snap_buf_b;
+        return slot >= 0 && slot < (int)v.size() && v[slot] ? v[slot]->data : nullptr;
+    }
+    return (stage_a ? c->snap_a : c->snap_b)[slot];
+}
+
+// For the direct (multi-slot) path the shared buffer carries validity; the per-slot byte mirrors it for
+// the older single-slot code paths and for the small debug print.
+static bool snap_host_is_ok(SplitCtx* c, bool stage_a, int slot) {
+    if (c->snap_direct) {
+        const auto& v = stage_a ? c->snap_buf_a : c->snap_buf_b;
+        return slot >= 0 && slot < (int)v.size() && v[slot] && v[slot]->host_ok;
+    }
+    return slot >= 0 && slot < (int)(stage_a ? c->snap_a_host_ok : c->snap_b_host_ok).size() &&
+           (stage_a ? c->snap_a_host_ok : c->snap_b_host_ok)[slot] != 0;
+}
+
+static void snap_assign_buf(SplitCtx* c, bool stage_a, int slot, const std::shared_ptr<SnapBuf>& b) {
+    if (slot < 0) return;
+    if (stage_a) {
+        if (slot < (int)c->snap_buf_a.size()) c->snap_buf_a[slot] = b;
+        if (slot < (int)c->snap_a.size()) c->snap_a[slot] = b ? b->data : nullptr;
+        if (slot < (int)c->snap_a_host_ok.size()) c->snap_a_host_ok[slot] = (b && b->host_ok) ? 1 : 0;
+    } else {
+        if (slot < (int)c->snap_buf_b.size()) c->snap_buf_b[slot] = b;
+        if (slot < (int)c->snap_b.size()) c->snap_b[slot] = b ? b->data : nullptr;
+        if (slot < (int)c->snap_b_host_ok.size()) c->snap_b_host_ok[slot] = (b && b->host_ok) ? 1 : 0;
+    }
+}
+
+static std::shared_ptr<SnapBuf> snap_pool_find(SplitCtx* c, const Hash128& h, bool stage_a) {
+    if (!c->snap_dedup) return nullptr;
+    auto& pool = c->sh->snap_pool;
+    auto it = pool.find(snap_make_key(h, stage_a));
+    if (it == pool.end()) return nullptr;
+    auto b = it->second.lock();
+    if (!b) { pool.erase(it); return nullptr; }
+    return b;  // a shared identity: host_ok false means it is only backed by hot stages for now
+}
+
+static void snap_pool_prune(SplitCtx* c) {
+    auto& pool = c->sh->snap_pool;
+    for (auto it = pool.begin(); it != pool.end();) {
+        if (it->second.expired()) it = pool.erase(it);
+        else ++it;
+    }
+}
+
+static void snap_pool_insert(SplitCtx* c, const Hash128& h, bool stage_a, const std::shared_ptr<SnapBuf>& b) {
+    if (!c->snap_dedup || !b) return;
+    auto& pool = c->sh->snap_pool;
+    pool[snap_make_key(h, stage_a)] = b;
+    if (pool.size() > (size_t)c->sh->slots * (size_t)c->snap_n * 4 + 16) snap_pool_prune(c);
+}
+
+static std::shared_ptr<SnapBuf> snap_buf_new(SplitCtx* c) {
+    auto* st = &c->sh->snap_stats;
+    ++st->live;
+    return std::shared_ptr<SnapBuf>(new SnapBuf{nullptr, 0, false}, [st](SnapBuf* x) {
+        if (x->data) {
+            const size_t bytes = x->bytes;
+            cudaFreeHost(x->data);
+            st->bytes_live -= bytes;
+            st->bytes_free_total += bytes;
+            ++st->frees;
+        }
+        --st->live;
+        delete x;
+    });
+}
+
+// Allocate the pinned host bytes only when a hot stage has to leave the GPU.
+static bool snap_buf_ensure(SplitCtx* c, SnapBuf& b, size_t bytes) {
+    if (b.data) return true;
+    uint8_t* p = nullptr;
+    cudaError_t e = cudaMallocHost(&p, bytes);
+    if (e != cudaSuccess) {
+        (void)cudaGetLastError();
+        ++c->sh->snap_stats.alloc_fails;
+        return false;
+    }
+    b.data = p;
+    b.bytes = bytes;
+    auto* st = &c->sh->snap_stats;
+    st->bytes_live += bytes;
+    st->bytes_alloc_total += bytes;
+    ++st->allocs;
+    return true;
+}
+
+static bool snap_hash_live_elsewhere(SplitCtx* c, const Hash128& h, int skip_slot) {
+    for (int hh = 0; hh < c->sh->slots; ++hh) {
+        if (hh == c->slot) continue;  // an identical hash in another worker is what the shared pool saves
+        SplitCtx* o = c->sh->handles[hh];
+        if (!o) continue;
+        for (int i = 0; i < o->snap_n; ++i) {
+            if (o->snap_pos[i] == (size_t)-1) continue;
+            if (o->snap_h[i].a == h.a && o->snap_h[i].b == h.b) return true;
+        }
+    }
+    (void)skip_slot;
+    return false;
+}
+
+// Invalidate one snapshot without releasing its hot stages (caller owns those). Used when a lazy host
+// allocation fails: the snapshot is dropped instead of leaving a state that has no backing copy.
+static void snap_invalidate_slot(SplitCtx* h, int i) {
+    if (i < 0 || i >= h->snap_n) return;
+    if (i < (int)h->snap_a_host_ok.size()) h->snap_a_host_ok[i] = 0;
+    if (i < (int)h->snap_b_host_ok.size()) h->snap_b_host_ok[i] = 0;
+    snap_assign_buf(h, true, i, nullptr);
+    snap_assign_buf(h, false, i, nullptr);
+    h->snap_pos[i] = (size_t)-1;
+    h->snap_h[i] = Hash128{0, 0};
+    h->snap_img[i] = 0;
+    h->snap_periodic[i] = 0;
+    if (i < (int)h->snap_bad.size()) h->snap_bad[i] = 1;
+    h->snap_ts[i] = 0;
+    if (h->snap_kv && h->kv_ok) {
+        h->kv_a[i].drop();
+        h->kv_b[i].drop();
+        h->kv_ok[i].store(0, std::memory_order_relaxed);
+    }
+}
+
 static void materialize_stage_host(SplitCtx* c, int h, int r, bool stage_a) {
     SplitShared& sh = *c->sh;
     SplitCtx* oh = sh.handles[h];
@@ -420,18 +585,47 @@ static void materialize_stage_host(SplitCtx* c, int h, int r, bool stage_a) {
     const int slot = stage_a ? sh.a_hot_slot[h][r] : sh.b_hot_slot[h][r];
     if (slot < 0 || slot >= oh->snap_n) return;
     if (oh->snap_pos[slot] == (size_t)-1) return;
-    uint8_t& ok = stage_a ? oh->snap_a_host_ok[slot] : oh->snap_b_host_ok[slot];
-    if (ok) return;
+    if (snap_host_is_ok(oh, stage_a, slot)) return;
     uint8_t* stage = stage_a ? sh.a_stage[h][r] : sh.b_stage[h][r];
     if (!stage) return;
-    Model* m = stage_a ? c->a : c->b;
+    Model* m = stage_a ? oh->a : oh->b;
     m->activate();
     m->sync_state_stream();
+    if (oh->snap_direct) {
+        ++sh.snap_stats.materialize;
+        auto& bv = stage_a ? oh->snap_buf_a : oh->snap_buf_b;
+        std::shared_ptr<SnapBuf> buf = (slot >= 0 && slot < (int)bv.size()) ? bv[slot] : nullptr;
+        if (!buf) {  // slot created without an identity (only possible on a legacy path)
+            buf = snap_buf_new(oh);
+            snap_assign_buf(oh, stage_a, slot, buf);
+            if (oh->snap_dedup) snap_pool_insert(oh, oh->snap_h[slot], stage_a, buf);
+        }
+        if (buf->host_ok) return;
+        const size_t bytes = stage_a ? oh->a->state_bytes() : oh->b->state_bytes();
+        if (!snap_buf_ensure(oh, *buf, bytes)) {
+            if (oh->snap_dedup_debug)
+                fprintf(stderr, "solo_snap_dedup: host alloc failed (%zu bytes), dropping slot=%d stage=%c worker=%d\n",
+                        bytes, slot, stage_a ? 'A' : 'B', h);
+            snap_invalidate_slot(oh, slot);
+            return;
+        }
+        cudaStream_t st = stage_a ? sh.a_copy[h] : sh.b_copy[h];
+        CK(cudaMemcpyAsync(buf->data, stage, bytes, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        buf->host_ok = true;
+        if (stage_a) { if (slot < (int)oh->snap_a_host_ok.size()) oh->snap_a_host_ok[slot] = 1; }
+        else { if (slot < (int)oh->snap_b_host_ok.size()) oh->snap_b_host_ok[slot] = 1; }
+        if (oh->snap_dedup_debug)
+            fprintf(stderr, "solo_snap_dedup: materialize worker=%d slot=%d stage=%c bytes=%zu live=%llu\n",
+                    h, slot, stage_a ? 'A' : 'B', bytes, (unsigned long long)sh.snap_stats.bytes_live.load());
+        return;
+    }
     uint8_t* dst = (stage_a ? oh->snap_a : oh->snap_b)[slot];
     cudaStream_t st = stage_a ? sh.a_copy[h] : sh.b_copy[h];
     CK(cudaMemcpyAsync(dst, stage, m->state_bytes(), cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    ok = 1;
+    if (stage_a) { if (slot < (int)oh->snap_a_host_ok.size()) oh->snap_a_host_ok[slot] = 1; }
+    else { if (slot < (int)oh->snap_b_host_ok.size()) oh->snap_b_host_ok[slot] = 1; }
 }
 
 static void release_b_stage(SplitCtx* c, int h, int r, bool keep_host = true) {
@@ -469,12 +663,15 @@ static void drop_snapshot_slot(SplitCtx* h, int i) {
         if (h->sh->b_hot_slot[h->slot][r] == i) release_b_stage(h, h->slot, r, false);
     for (int r = 0; r < kHotA; ++r)
         if (h->sh->a_hot_slot[h->slot][r] == i) release_a_stage(h, h->slot, r, false);
+    snap_assign_buf(h, true, i, nullptr);
+    snap_assign_buf(h, false, i, nullptr);
     if (i < (int)h->snap_a_host_ok.size()) h->snap_a_host_ok[i] = 0;
     if (i < (int)h->snap_b_host_ok.size()) h->snap_b_host_ok[i] = 0;
     h->snap_pos[i] = (size_t)-1;
     h->snap_h[i] = Hash128{0, 0};
     h->snap_img[i] = 0;
     h->snap_periodic[i] = 0;
+    if (i < (int)h->snap_bad.size()) h->snap_bad[i] = 1;
     h->snap_ts[i] = 0;
     if (h->snap_kv && h->kv_ok) {
         h->kv_a[i].drop();
@@ -838,14 +1035,63 @@ static void kv_prune_dead(SplitCtx* c) {
         }
 }
 
-static void snap_save(SplitCtx* c, bool stage_a, int slot) {
+static void snap_save(SplitCtx* c, bool stage_a, int slot, const Hash128& hash) {
+    if (slot >= 0 && slot < (int)c->snap_bad.size() && !stage_a && c->snap_bad[slot]) return;
+    if (slot >= 0 && slot < (int)c->snap_h.size()) c->snap_h[slot] = hash;
+    if (slot >= 0 && slot < (int)c->snap_bad.size() && stage_a) c->snap_bad[slot] = 0;
+    if (stage_a) {
+        ++c->sh->snap_stats.saves;
+        if (c->snap_dedup && snap_hash_live_elsewhere(c, hash, slot))
+            ++c->sh->snap_stats.hash_dups;
+    }
     Model* m = stage_a ? c->a : c->b;
-    uint8_t* dst = (stage_a ? c->snap_a : c->snap_b)[slot];
     m->activate();
     if (c->snap_direct) {
         const int h = c->slot;
         SplitShared& sh = *c->sh;
         const int K = stage_a ? kHotA : kHotB;
+        std::shared_ptr<SnapBuf> buf;
+        if (c->snap_dedup) {
+            buf = snap_pool_find(c, hash, stage_a);
+            if (buf) ++sh.snap_stats.save_hits;
+            else ++sh.snap_stats.save_misses;
+        }
+        if (!buf) {
+            buf = snap_buf_new(c);
+            if (c->snap_dedup) snap_pool_insert(c, hash, stage_a, buf);
+        }
+        // Share the identity before deciding where the bytes live: host_ok false is valid while this
+        // slot (and any other reference) keeps its own hot GPU stage.
+        snap_assign_buf(c, stage_a, slot, buf);
+        if (c->snap_dedup_debug && c->snap_dedup)
+            fprintf(stderr, "solo_snap_dedup: save-%s worker=%d slot=%d stage=%c host=%d hash=%016llx%016llx live=%llu\n",
+                    buf->host_ok ? "hit" : "share", h, slot, stage_a ? 'A' : 'B', (int)buf->host_ok,
+                    (unsigned long long)hash.a, (unsigned long long)hash.b,
+                    (unsigned long long)sh.snap_stats.bytes_live.load());
+        if (buf->host_ok) {
+            for (int r = 0; r < K; ++r) {
+                const int hs = stage_a ? sh.a_hot_slot[h][r] : sh.b_hot_slot[h][r];
+                if (hs == slot) {
+                    if (stage_a) release_a_stage(c, h, r, false);
+                    else release_b_stage(c, h, r, false);
+                }
+            }
+            return;
+        }
+        auto save_direct_host = [&]() {
+            const size_t bytes = stage_a ? c->a->state_bytes() : c->b->state_bytes();
+            if (!snap_buf_ensure(c, *buf, bytes)) {
+                if (c->snap_dedup_debug)
+                    fprintf(stderr, "solo_snap_dedup: host alloc failed (%zu bytes), dropping slot=%d stage=%c worker=%d\n",
+                            bytes, slot, stage_a ? 'A' : 'B', h);
+                snap_invalidate_slot(c, slot);
+                return;
+            }
+            m->save_state(buf->data);
+            buf->host_ok = true;
+            if (stage_a) { if (slot < (int)c->snap_a_host_ok.size()) c->snap_a_host_ok[slot] = 1; }
+            else { if (slot < (int)c->snap_b_host_ok.size()) c->snap_b_host_ok[slot] = 1; }
+        };
         int r = -1;
         if (stage_a) {
             for (int j = 0; j < K; ++j) if (sh.a_hot_slot[h][j] == slot) { r = j; break; }
@@ -861,14 +1107,12 @@ static void snap_save(SplitCtx* c, bool stage_a, int slot) {
             if (r < 0) r = 0;
             if (!sh.a_stage[h][r])
                 sh.a_stage[h][r] = (uint8_t*)m->vmm_stage_map(16 + h * kHotA + r, m->state_bytes());
-            if (sh.a_stage[h][r]) {
-                const int old = sh.a_hot_slot[h][r];
-                if (old >= 0 && old != slot) materialize_stage_host(c, h, r, true);
-                m->save_state_dev(sh.a_stage[h][r]);
-                sh.a_hot_slot[h][r] = slot;
-                if (slot < (int)c->snap_a_host_ok.size()) c->snap_a_host_ok[slot] = 0;
-                return;
-            }
+            if (!sh.a_stage[h][r]) { save_direct_host(); return; }
+            const int old = sh.a_hot_slot[h][r];
+            if (old >= 0 && old != slot) materialize_stage_host(c, h, r, true);
+            m->save_state_dev(sh.a_stage[h][r]);
+            sh.a_hot_slot[h][r] = slot;
+            return;
         } else {
             for (int j = 0; j < K; ++j) if (sh.b_hot_slot[h][j] == slot) { r = j; break; }
             if (r < 0) for (int j = 0; j < K; ++j) if (sh.b_hot_slot[h][j] < 0) { r = j; break; }
@@ -883,20 +1127,15 @@ static void snap_save(SplitCtx* c, bool stage_a, int slot) {
             if (r < 0) r = 0;
             if (!sh.b_stage[h][r])
                 sh.b_stage[h][r] = (uint8_t*)m->vmm_stage_map(h * kHotB + r, m->state_bytes());
-            if (sh.b_stage[h][r]) {
-                const int old = sh.b_hot_slot[h][r];
-                if (old >= 0 && old != slot) materialize_stage_host(c, h, r, false);
-                m->save_state_dev(sh.b_stage[h][r]);
-                sh.b_hot_slot[h][r] = slot;
-                if (slot < (int)c->snap_b_host_ok.size()) c->snap_b_host_ok[slot] = 0;
-                return;
-            }
+            if (!sh.b_stage[h][r]) { save_direct_host(); return; }
+            const int old = sh.b_hot_slot[h][r];
+            if (old >= 0 && old != slot) materialize_stage_host(c, h, r, false);
+            m->save_state_dev(sh.b_stage[h][r]);
+            sh.b_hot_slot[h][r] = slot;
+            return;
         }
-        m->save_state(dst);
-        if (stage_a) { if (slot < (int)c->snap_a_host_ok.size()) c->snap_a_host_ok[slot] = 1; }
-        else { if (slot < (int)c->snap_b_host_ok.size()) c->snap_b_host_ok[slot] = 1; }
-        return;
     }
+    uint8_t* dst = (stage_a ? c->snap_a : c->snap_b)[slot];
     if (!c->snap_host) {
         m->save_state_dev(dst);
         return;
@@ -931,7 +1170,8 @@ static void snap_sync_copy(SplitCtx* c, bool stage_a) {
 
 static void snap_restore_state(SplitCtx* c, bool stage_a, int slot) {
     Model* m = stage_a ? c->a : c->b;
-    uint8_t* src = (stage_a ? c->snap_a : c->snap_b)[slot];
+    uint8_t* src = snap_host_data(c, stage_a, slot);
+    if (!src) throw std::runtime_error("snapshot state has no host backing");
     m->activate();
     if (c->snap_host) m->load_state_async(src);  // caller synchronizes (A/B overlap in multi-slot)
     else m->load_state_dev(src);
@@ -1009,12 +1249,20 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
                 c->snap_h.assign(c->snap_n, Hash128{0, 0});
                 c->snap_img.assign(c->snap_n, 0);
                 c->snap_periodic.assign(c->snap_n, 0);
+                c->snap_bad.assign(c->snap_n, 0);
                 c->snap_ts.assign(c->snap_n, 0);
                 {
                     const int per = env_int("SOLO_SPLIT_SNAP_PERIOD_SLOTS", c->snap_direct ? 0 : c->snap_n / 4);
                     c->snap_period_n = std::max(0, std::min(per, c->snap_n - 1));
                 }
-                const bool want_host = c->snap_direct || env_int("SOLO_SPLIT_SNAP_HOST", 1) != 0;
+                c->snap_dedup = c->snap_direct && env_int("SOLO_SNAP_DEDUP", 1) != 0;
+                c->snap_dedup_debug = env_int("SOLO_SNAP_DEDUP_DEBUG", 0) != 0;
+                if (c->snap_direct) {
+                    c->snap_host = true;  // host state is allocated lazily per live snapshot
+                    c->snap_buf_a.assign(c->snap_n, nullptr);
+                    c->snap_buf_b.assign(c->snap_n, nullptr);
+                }
+                const bool want_host = !c->snap_direct && env_int("SOLO_SPLIT_SNAP_HOST", 1) != 0;
                 if (want_host) {
                     const size_t need_host = (za + zb) * (size_t)c->snap_n;
                     const size_t avail = mem_available();
@@ -1153,33 +1401,14 @@ void* solo_split_open_sibling(void* h, int slot) {
                 c->snap_h.assign(c->snap_n, Hash128{0, 0});
                 c->snap_img.assign(c->snap_n, 0);
                 c->snap_periodic.assign(c->snap_n, 0);
+                c->snap_bad.assign(c->snap_n, 0);
                 c->snap_ts.assign(c->snap_n, 0);
                 c->snap_period_n = std::max(0, std::min(env_int("SOLO_SPLIT_SNAP_PERIOD_SLOTS", 0), c->snap_n - 1));
-                const size_t need_host = (za + zb) * (size_t)c->snap_n;
-                const size_t avail = mem_available();
-                cudaError_t e1 = cudaErrorMemoryAllocation, e2 = cudaSuccess;
-                if (!avail || avail > need_host + ((size_t)1 << 30)) {
-                    e1 = cudaMallocHost(&c->snap_host_a, za * (size_t)c->snap_n);
-                    if (e1 == cudaSuccess)
-                        e2 = cudaMallocHost(&c->snap_host_b, zb * (size_t)c->snap_n);
-                    if (e1 == cudaSuccess && e2 == cudaSuccess) {
-                        c->snap_host = true;
-                        for (int i = 0; i < c->snap_n; ++i) {
-                            c->snap_a[i] = c->snap_host_a + (size_t)i * za;
-                            c->snap_b[i] = c->snap_host_b + (size_t)i * zb;
-                        }
-                    } else {
-                        if (e1 == cudaSuccess) cudaFreeHost(c->snap_host_a);
-                        c->snap_host_a = c->snap_host_b = nullptr;
-                        (void)cudaGetLastError();
-                        fprintf(stderr, "solo_split: sibling host snapshot allocation failed (%s), disabling its snapshots\n",
-                                cudaGetErrorString(e1 == cudaSuccess ? e2 : e1));
-                    }
-                } else {
-                    fprintf(stderr, "solo_split: host RAM too low for sibling snapshots (%.0f MiB available, need %.0f MiB), disabling them\n",
-                            avail / 1048576.0, need_host / 1048576.0);
-                }
-                if (!c->snap_host) c->snap_n = 0;
+                c->snap_dedup = env_int("SOLO_SNAP_DEDUP", 1) != 0;
+                c->snap_dedup_debug = env_int("SOLO_SNAP_DEDUP_DEBUG", 0) != 0;
+                c->snap_host = true;  // host state is allocated lazily per live snapshot
+                c->snap_buf_a.assign(c->snap_n, nullptr);
+                c->snap_buf_b.assign(c->snap_n, nullptr);
             }
             if (c->snap_n > 0) {
                 const bool streaming = c->a->kv_streaming() || c->b->kv_streaming();
@@ -1243,6 +1472,8 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         c->sp.min_p = min_p;
         c->seed = seed;
         c->stopped = false;
+        c->q5_s = 6;
+        c->q5_t = 10;
         pipe_rollback(c);  // A may be ahead of the committed sequence
         const size_t n_prompt = (size_t)n;
         if (n_prompt > 0) ++c->snap_requests;
@@ -1488,6 +1719,8 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                     hp = pos;
                     const int slot = c->snap_next_period++ % c->snap_period_n;
                     c->snap_pos[slot] = (size_t)-1;
+                    snap_assign_buf(c, true, slot, nullptr);
+                    snap_assign_buf(c, false, slot, nullptr);
                     c->kv_ok[slot].store(0, std::memory_order_relaxed);
                     c->kv_a[slot].drop();
                     c->kv_b[slot].drop();
@@ -1516,7 +1749,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                     }
                     c->a->activate();
                     for (const auto& pr : periods)
-                        if (pr.pos == n0 + p) snap_save(c, true, pr.slot);
+                        if (pr.pos == n0 + p) snap_save(c, true, pr.slot, pr.hash);
                     kv_before_write(c, true, n0 + p, m);
                     c->a->forward(tk + p, m, n0 + p, nullptr, false);
                     memcpy(c->pbuf[slot], c->a->stage_res(), (size_t)m * c->hc * 4);
@@ -1548,7 +1781,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 c->b->forward_res(c->pbuf[it.slot], it.count, it.pos, nullptr, false);
                 if (c->mtp && getenv("SOLO_SPLIT_MTP")[0] != '2') c->b->mtp_catchup(tk + (it.pos - n0), it.count, it.pos);
                 for (const auto& pr : periods)
-                    if (pr.pos == it.pos + it.count) snap_save(c, false, pr.slot);
+                    if (pr.pos == it.pos + it.count) snap_save(c, false, pr.slot, pr.hash);
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     freeq.push_back(it.slot);
@@ -1567,6 +1800,18 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         for (const auto& pr : periods) {
             if (pr.pos >= done_n) continue;
             const int slot = pr.slot;
+            if (slot >= 0 && slot < (int)c->snap_bad.size() && c->snap_bad[slot]) {
+                c->snap_pos[slot] = (size_t)-1;
+                c->snap_h[slot] = Hash128{0, 0};
+                c->snap_periodic[slot] = 0;
+                c->snap_ts[slot] = 0;
+                if (c->snap_kv && c->kv_ok) {
+                    c->kv_a[slot].drop();
+                    c->kv_b[slot].drop();
+                    c->kv_ok[slot].store(0, std::memory_order_relaxed);
+                }
+                continue;
+            }
             c->snap_pos[slot] = (size_t)pr.pos;
             c->snap_h[slot] = pr.hash;
             c->snap_img[slot] = cur_has_img ? 1 : 0;
@@ -1593,10 +1838,17 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 c->snap_ts[slot] = ++c->snap_clock;
                 kv_save_snapshot(c, slot, (size_t)done_n);
                 c->a->activate();
-                snap_save(c, true, slot);
+                snap_save(c, true, slot, c->seq_h);
                 c->b->activate();
-                snap_save(c, false, slot);
+                snap_save(c, false, slot, c->seq_h);
             }
+        }
+        if (c->snap_dedup_debug) {
+            const auto& st = c->sh->snap_stats;
+            fprintf(stderr, "solo_snap_dedup: req worker=%d saves=%llu hits=%llu misses=%llu dups=%llu mat=%llu merges=%llu allocs=%llu fails=%llu live=%.1fMB pool=%zu\n",
+                    c->slot, st.saves.load(), st.save_hits.load(), st.save_misses.load(), st.hash_dups.load(),
+                    st.materialize.load(), st.materialize_merges.load(), st.allocs.load(), st.alloc_fails.load(),
+                    st.bytes_live.load() / 1048576.0, (unsigned long long)st.live.load());
         }
         c->img_spans.clear();
         if (done_tn < tn) {
@@ -1908,6 +2160,10 @@ int solo_split_step(void* h, int* out, int cap) {
                 from_lookup = !d.empty();
             }
             if (d.empty() && c->mtp) {
+                if (c->b->draft_head_is_q5()) {
+                    const double acc = c->q5_s / std::max(c->q5_t, 1e-9);
+                    c->b->set_draft_head(acc >= 0.80);
+                }
                 const int kmax = std::min(c->mtp_max,
                                           std::max(1, c->best_len(c->mtp_max, c->macc_s / std::max(c->macc_t, 1e-9))));
                 SampleParams greedy;
@@ -1976,6 +2232,10 @@ int solo_split_step(void* h, int* out, int cap) {
             double& t_ = from_lookup ? c->acc_t : c->macc_t;
             s_ = s_ * 0.97 + i;
             t_ = t_ * 0.97 + i + (i < K ? 1 : 0);
+            if (!from_lookup) {
+                c->q5_s = c->q5_s * 0.97 + i;
+                c->q5_t = c->q5_t * 0.97 + i + (i < K ? 1 : 0);
+            }
             static const bool online = getenv("SOLO_COST_ONLINE") && atoi(getenv("SOLO_COST_ONLINE"));  // as gen.cpp
             if (online) c->cost[1 + K] = 0.9 * c->cost[1 + K] + 0.1 * tv;
         }
@@ -2034,6 +2294,25 @@ void solo_split_snap_stats(void* h, long* s) {
     s[8] = (long)c->snap_reused_tokens;
 }
 
+// Covers every worker sharing this handle's model: snapshots deduplication and lazy host-state pool.
+void solo_split_snap_dedup_stats(void* h, long* s) {
+    auto* c = (SplitCtx*)h;
+    const auto& st = c->sh->snap_stats;
+    s[0] = (long)st.saves.load();
+    s[1] = (long)st.save_hits.load();
+    s[2] = (long)st.save_misses.load();
+    s[3] = (long)st.hash_dups.load();
+    s[4] = (long)st.materialize.load();
+    s[5] = (long)st.materialize_merges.load();
+    s[6] = (long)st.allocs.load();
+    s[7] = (long)st.alloc_fails.load();
+    s[8] = (long)st.frees.load();
+    s[9] = (long)st.bytes_live.load();
+    s[10] = (long)st.bytes_alloc_total.load();
+    s[11] = (long)st.bytes_free_total.load();
+    s[12] = (long)st.live.load();
+}
+
 void solo_split_reset(void* h) {
     SharedGuard guard((SplitCtx*)h);
     auto* c = (SplitCtx*)h;
@@ -2057,6 +2336,13 @@ void solo_split_reset(void* h) {
     c->salt_valid = false;
     c->salt_hi = c->salt_lo = 0;
     for (size_t& p : c->snap_pos) p = (size_t)-1;
+    if (c->snap_direct) {
+        for (int i = 0; i < c->snap_n; ++i) {
+            snap_assign_buf(c, true, i, nullptr);
+            snap_assign_buf(c, false, i, nullptr);
+        }
+        snap_pool_prune(c);
+    }
     if (c->snap_kv) {
         for (int i = 0; i < c->snap_n; ++i) {
             c->kv_a[i].drop();
@@ -2068,6 +2354,7 @@ void solo_split_reset(void* h) {
     c->snap_next_period = 0;
     c->snap_next_end = 0;
     c->snap_max = 0;
+    for (uint8_t& b : c->snap_bad) b = 0;
     if (c->sh->slots > 1) {
         for (int r = 0; r < kHotB; ++r) release_b_stage(c, c->slot, r, false);
         for (int r = 0; r < kHotA; ++r) release_a_stage(c, c->slot, r, false);

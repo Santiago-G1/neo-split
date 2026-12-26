@@ -113,6 +113,7 @@ struct Model::Impl {
     DW dset_w;
     std::vector<int> dset_map;
     bool last_draft = false;  // the last head call used dset_w (sampled indices need dset_map)
+    bool use_dset = true;      // Q5K draft head is used only when its acceptance estimate is high
     // n-gram table warming (SOLO_NGRAM_WARM): a low-priority thread pages the mapped table into the page cache
     std::thread warm;
     std::atomic<bool> warm_stop{false};
@@ -223,18 +224,123 @@ size_t output_rows_bytes(GGUF& G) {
 }
 
 // draft set: the first draft_V token ids of the file SOLO_DRAFT_SET (one per line); no file: the first draft_V token ids
+// Simple per-32 affine Q5_K quantizer (5-bit q, 6-bit scales/mins), then ls_repack() turns it into Q5L.
+__global__ void k_quant_q5k(const float* __restrict__ src, uint8_t* __restrict__ dst, int K, int M) {
+    const long nb = (long)M * (K / 256);
+    for (long b = (long)blockIdx.x * blockDim.x + threadIdx.x; b < nb; b += (long)gridDim.x * blockDim.x) {
+        const float* x = src + (size_t)b * 256;
+        uint8_t* y = dst + (size_t)b * 176;
+        float scale[8], base[8];
+        float max_scale = 0.f, max_base = 0.f;
+        for (int j = 0; j < 8; ++j) {
+            const float* g = x + 32 * j;
+            float mn = g[0], mx = g[0];
+            for (int i = 1; i < 32; ++i) { mn = fminf(mn, g[i]); mx = fmaxf(mx, g[i]); }
+            float s, bb;
+            if (mn < 0.f) { bb = -mn; s = (mx - mn) / 31.f; }
+            else { bb = 0.f; s = mx / 31.f; }
+            if (s < 0.f) s = 0.f;
+            scale[j] = s; base[j] = bb;
+            max_scale = fmaxf(max_scale, s);
+            max_base = fmaxf(max_base, bb);
+        }
+        const float df = max_scale > 0.f ? max_scale / 63.f : 0.f;
+        const float dminf = max_base > 0.f ? max_base / 63.f : 0.f;
+        const __half dh = __float2half(df), dmh = __float2half(dminf);
+        const float d = __half2float(dh), dmin = __half2float(dmh);
+        uint8_t sc[8], mm[8];
+        for (int j = 0; j < 8; ++j) {
+            int si = d > 0.f ? (int)rintf(scale[j] / d) : 0;
+            int mi = dmin > 0.f ? (int)rintf(base[j] / dmin) : 0;
+            sc[j] = (uint8_t)(si < 0 ? 0 : (si > 63 ? 63 : si));
+            mm[j] = (uint8_t)(mi < 0 ? 0 : (mi > 63 ? 63 : mi));
+        }
+        uint8_t scales[12] = {0};
+        for (int j = 0; j < 4; ++j) { scales[j] = sc[j] & 63; scales[j + 4] = mm[j] & 63; }
+        for (int j = 4; j < 8; ++j) {
+            scales[j + 4] = (uint8_t)((sc[j] & 15) | ((mm[j] & 15) << 4));
+            scales[j - 4] |= (uint8_t)((sc[j] >> 4) << 6);
+            scales[j] |= (uint8_t)((mm[j] >> 4) << 6);
+        }
+        uint8_t L[256];
+        for (int j = 0; j < 8; ++j) {
+            const float a = d * sc[j];
+            const float bb = dmin * mm[j];
+            for (int i = 0; i < 32; ++i) {
+                int q = a > 0.f ? (int)rintf((x[32 * j + i] + bb) / a) : 0;
+                L[32 * j + i] = (uint8_t)(q < 0 ? 0 : (q > 31 ? 31 : q));
+            }
+        }
+        memcpy(y, &dh, 2);
+        memcpy(y + 2, &dmh, 2);
+        memcpy(y + 4, scales, 12);
+        uint8_t* qh = y + 16;
+        uint8_t* qs = y + 48;
+        memset(qh, 0, 32);
+        for (int v = 0; v < 256; ++v) {
+            const int l = v % 32, g = v / 64, h = (v % 64) / 32;
+            qh[l] |= (uint8_t)(((L[v] >> 4) & 1) << (2 * g + h));
+        }
+        for (int j = 0; j < 256; j += 64) {
+            for (int l = 0; l < 32; ++l) qs[l] = (L[j + l] & 15) | ((L[j + l + 32] & 15) << 4);
+            qs += 32;
+        }
+    }
+}
+
+// Lossless Q4_0 -> Q40L lane-sliced repack (same bytes per row). Source and destination must not overlap in
+// the rows this launch covers.
+__global__ void k_pack_q40l(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int K, long nrows) {
+    const long n = nrows * (K / 2048) * 32;
+    const size_t rb = (size_t)(K / 32) * 18;
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
+        const int lane = (int)(i % 32);
+        const long t = i / 32;
+        const int chunk = (int)(t % (K / 2048));
+        const int row = (int)(t / (K / 2048));
+        const int b0 = chunk * 64 + 2 * lane;
+        const uint8_t* p0 = src + (size_t)row * rb + (size_t)b0 * 18;
+        const uint8_t* p1 = p0 + 18;
+        uint8_t* d = dst + (size_t)row * rb + (size_t)chunk * 1152;
+        for (int g = 0; g < 2; ++g) {
+            const uint8_t* p = g == 0 ? p0 : p1;
+            uint8_t nib[32];
+            for (int j = 0; j < 16; ++j) {
+                nib[j] = p[2 + j] & 0xF;
+                nib[16 + j] = (p[2 + j] >> 4) & 0xF;
+            }
+            for (int w = 0; w < 4; ++w) {
+                uint32_t word = 0;
+                for (int k = 0; k < 8; ++k) word |= (uint32_t)nib[8 * w + k] << (4 * k);
+                *(uint32_t*)(d + g * 512 + lane * 16 + w * 4) = word;
+            }
+        }
+        uint32_t sc;
+        memcpy(&sc, p0, 2);
+        memcpy((uint8_t*)&sc + 2, p1, 2);
+        *(uint32_t*)(d + 1024 + lane * 4) = sc;
+    }
+}
+
 template <class I>
-void load_draft_set(I& im, size_t row, int n_vocab) {
+void load_draft_set(I& im, size_t row, int64_t K, int n_vocab) {
     im.draft_V = env_int("SOLO_DRAFT_VOCAB", 32768);
     im.dset_row = row;
+    const bool q5k = env_int("SOLO_DRAFT_Q5K", 0) != 0;
     const char* ds = getenv("SOLO_DRAFT_SET");
-    if (!ds || !*ds) return;
-    std::ifstream f(ds);
-    int t;
-    while ((int)im.dset_map.size() < im.draft_V && f >> t)
-        if (t >= 0 && t < n_vocab) im.dset_map.push_back(t);
-    if (im.dset_map.empty()) throw std::runtime_error(fmt("draft set %s: no token ids", ds));
-    im.draft_V = (int)im.dset_map.size();
+    if (ds && *ds) {
+        std::ifstream f(ds);
+        int t;
+        while ((int)im.dset_map.size() < im.draft_V && f >> t)
+            if (t >= 0 && t < n_vocab) im.dset_map.push_back(t);
+        if (im.dset_map.empty()) throw std::runtime_error(fmt("draft set %s: no token ids", ds));
+        im.draft_V = (int)im.dset_map.size();
+    } else if (q5k) {
+        for (int i = 0; i < im.draft_V; ++i) im.dset_map.push_back(i);
+    } else {
+        return;
+    }
+    if (q5k) im.dset_row = row_bytes(T_Q5_K, K);
 }
 
 }  // namespace
@@ -353,7 +459,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     {
         int na = 0, nr = 0;
         for (int il = stage_begin; il < il_end; ++il) (il < (int)hp.recurrent.size() && hp.recurrent[il] ? nr : na)++;
-        if (stage_last) load_draft_set(*im, output_rows_bytes(G), hp.n_vocab);
+        if (stage_last) load_draft_set(*im, output_rows_bytes(G), (int64_t)G.need("output.weight").ne[0], hp.n_vocab);
         reserve(total, na, nr);
     }
     std::map<std::string, const uint8_t*> dev;
@@ -456,6 +562,34 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         }
         fprintf(stderr, "solo: %zu Q8_0 matrices (%.2f GB) in Q8L, rows checked (%.1f s)\n", nm, nb / 1e9, now_s() - t0);
     }
+    // MTP block dense Q4_0 matrices: lossless lane-sliced layout for the draft's T=1 matvecs.
+    if (env_int("SOLO_MTP_Q40L", 0)) {
+        const std::string pre = "blk." + std::to_string(hp.n_layer) + ".";
+        for (const char* suf : {"attn_q.weight", "attn_output.weight", "ffn_gate_exps.weight",
+                                "ffn_up_exps.weight"}) {
+            const std::string n = pre + suf;
+            auto it = dev.find(n);
+            if (it == dev.end()) continue;
+            const GTensor& t = G.need(n);
+            if (t.type != T_Q4_0 || t.ne[0] % 2048) continue;
+            const int64_t K = t.ne[0], nrows = (int64_t)t.ne[1] * (int64_t)t.ne[2];
+            const size_t rb = row_bytes(t.type, K);
+            const int64_t slab = std::max<int64_t>(1, (int64_t)(64 << 20) / (int64_t)rb);
+            uint8_t* tmp = nullptr;
+            CK(cudaMalloc(&tmp, (size_t)std::min(slab, nrows) * rb));
+            for (int64_t r0 = 0; r0 < nrows; r0 += slab) {
+                const int64_t m = std::min(slab, nrows - r0);
+                CK(cudaMemcpyAsync(tmp, it->second + (size_t)r0 * rb, (size_t)m * rb, cudaMemcpyDeviceToDevice, im->st));
+                const long threads = (long)m * (K / 2048) * 32;
+                k_pack_q40l<<<(unsigned)std::min<long>((threads + 255) / 256, 4096), 256, 0, im->st>>>(
+                    tmp, const_cast<uint8_t*>(it->second) + (size_t)r0 * rb, (int)K, (long)m);
+            }
+            CK(cudaStreamSynchronize(im->st));
+            cudaFree(tmp);
+            ls_t[n] = T_Q40L;
+            fprintf(stderr, "solo: MTP %s in Q40L (%.1f MB)\n", n.c_str(), (double)nrows * rb / 1e6);
+        }
+    }
     // I3L (i3l.cuh): the IQ3_S expert matrices lane-sliced for the decode kernels; same values (every row checked)
     if (env_int("SOLO_I3L", 1) && !env_int("SOLO_MOE_GROUPED", 0)) {
         const double t0 = now_s();
@@ -520,6 +654,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         for (auto& kv : dev) {
             const GTensor& t = G.need(kv.first);
             if (t.type == T_F32 || t.type == T_F16 || t.type == T_BF16) continue;
+            if (W(kv.first).type == T_Q40L) continue;
             gemm_h2_check(W(kv.first), kv.first.c_str());
         }
         CK(cudaDeviceSynchronize());
@@ -665,16 +800,43 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
                                        now_s() - t0);
         });
     }
-    if (im->dset_mem) {  // the draft set's output rows gathered into one matrix
+    if (im->dset_mem) {  // draft head rows: gathered as-is, or quantized to Q5_K and lane-sliced
         DW w = output;
         w.M = im->draft_V;
         uint8_t* d = im->dset_mem;
-        for (int i = 0; i < im->draft_V; ++i)
-            CK(cudaMemcpy(d + (size_t)i * w.row_bytes, output.d + (size_t)im->dset_map[i] * output.row_bytes,
-                          output.row_bytes, cudaMemcpyDeviceToDevice));
-        w.d = d;
-        im->dset_w = w;
-        fprintf(stderr, "solo: draft set %s, %d tokens (%.1f MB)\n", getenv("SOLO_DRAFT_SET"), im->draft_V, w.M * w.row_bytes / 1e6);
+        const bool q5k = env_int("SOLO_DRAFT_Q5K", 0) != 0;
+        if (q5k) {
+            bool identity = (int)im->dset_map.size() == im->draft_V;
+            for (int i = 0; identity && i < im->draft_V; ++i) identity = im->dset_map[i] == i;
+            if (!identity) throw std::runtime_error("SOLO_DRAFT_Q5K needs the identity draft map");
+            if (output.K % 256) throw std::runtime_error("SOLO_DRAFT_Q5K needs K % 256 == 0");
+            const int chunk = 1024;
+            float* tmpf = nullptr;
+            CK(cudaMalloc(&tmpf, (size_t)chunk * output.K * 4));
+            for (int r0 = 0; r0 < im->draft_V; r0 += chunk) {
+                const int nr = std::min(chunk, im->draft_V - r0);
+                dequant_rows(output, r0, nr, tmpf, im->st);
+                const long nb = (long)nr * (output.K / 256);
+                k_quant_q5k<<<(unsigned)std::min<long>((nb + 255) / 256, 4096), 256, 0, im->st>>>(
+                    tmpf, d + (size_t)r0 * im->dset_row, (int)output.K, nr);
+            }
+            CK(cudaStreamSynchronize(im->st));
+            cudaFree(tmpf);
+            const uint32_t lt = ls_repack(T_Q5_K, d, output.K, im->draft_V, im->st);
+            w.type = lt == T_Q5L ? T_Q5L : lt;
+            w.row_bytes = im->dset_row;
+            w.d = d;
+            im->dset_w = w;
+            fprintf(stderr, "solo: draft head %s, %d tokens (%.1f MB)\n", qinfo(w.type).name, im->draft_V,
+                    w.M * w.row_bytes / 1e6);
+        } else {
+            for (int i = 0; i < im->draft_V; ++i)
+                CK(cudaMemcpy(d + (size_t)i * w.row_bytes, output.d + (size_t)im->dset_map[i] * output.row_bytes,
+                              output.row_bytes, cudaMemcpyDeviceToDevice));
+            w.d = d;
+            im->dset_w = w;
+            fprintf(stderr, "solo: draft set %s, %d tokens (%.1f MB)\n", getenv("SOLO_DRAFT_SET"), im->draft_V, w.M * w.row_bytes / 1e6);
+        }
     }
     if (im->prof) im->use_graphs = false;
 
@@ -1864,7 +2026,7 @@ void Model::head(const float* res, const float* norm, const DW& down, const DW& 
         I.last_draft = false;
         I.last_V = hp.n_vocab;
     } else {
-        const bool ds = I.dset_w.d && nv == I.draft_V;
+        const bool ds = I.use_dset && I.dset_w.d && nv == I.draft_V;
         matvec_rows(ds ? I.dset_w : output, 0, nv, I.mixed, I.logits, n, nv, 0, st);
         I.last_draft = ds;
         I.last_V = nv;
@@ -2488,6 +2650,8 @@ void Model::mtp_draft(int tok, int pos, int step) {
 }
 
 void Model::mtp_reset() { CK(cudaMemset(im->mtp_pending, 0, (size_t)hp.hc * hp.n_embd * 4)); }
+void Model::set_draft_head(int on) { im->use_dset = on != 0; }
+bool Model::draft_head_is_q5() const { return im->dset_w.type == T_Q5L; }
 
 }  // namespace solo
 

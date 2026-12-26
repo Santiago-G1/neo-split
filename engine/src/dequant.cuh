@@ -36,6 +36,7 @@ template <> struct QT<T_IQ3_S> { static constexpr int BLK = 256, BYTES = 110; };
 template <> struct QT<T_IQ4_XS> { static constexpr int BLK = 256, BYTES = 136; };
 template <> struct QT<T_IQ1_M> { static constexpr int BLK = 256, BYTES = 56; };
 template <> struct QT<T_Q4L> { static constexpr int BLK = 256, BYTES = 144; };
+template <> struct QT<T_Q40L> { static constexpr int BLK = 256, BYTES = 144; };
 template <> struct QT<T_Q5L> { static constexpr int BLK = 256, BYTES = 176; };
 template <> struct QT<T_Q6L> { static constexpr int BLK = 256, BYTES = 210; };
 template <> struct QT<T_I4L> { static constexpr int BLK = 256, BYTES = 136; };
@@ -91,6 +92,20 @@ template <> __device__ __forceinline__ void dq8<T_Q4_0>(const uint8_t* __restric
     const uint8_t* q = b->qs + (off & 15);
 #pragma unroll
     for (int i = 0; i < 8; ++i) v[i] = (float)((hi ? (q[i] >> 4) : (q[i] & 0xF)) - 8) * d;
+}
+
+// Q40L: Q4_0 lane-sliced (two 32-value blocks per lane). Group j of a 256-value super-block maps to lane
+// (sb%8)*4 + (j/4)/2, block (j/4)&1 and word (j%4) of that lane's 16-byte half.
+template <> __device__ __forceinline__ void dq8<T_Q40L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
+    const int chunk = sb / 8, in = sb % 8;
+    const int blk = j / 4, word = j % 4;
+    const int lane = in * 4 + blk / 2;
+    const uint8_t* base = row + (size_t)chunk * 1152;
+    const uint32_t w = *(const uint32_t*)(base + (blk & 1 ? 512 : 0) + lane * 16 + word * 4);
+    const uint32_t sc = *(const uint32_t*)(base + 1024 + lane * 4);
+    const float d = __half2float(blk & 1 ? *((const __half*)&sc + 1) : *(const __half*)&sc);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = (float)(((w >> (4 * i)) & 0xF) - 8) * d;
 }
 
 template <> __device__ __forceinline__ void dq8<T_Q8_0>(const uint8_t* __restrict__ row, int sb, int j, float* v) {

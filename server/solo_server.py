@@ -358,6 +358,9 @@ class SplitEngine:
         self.can_snap_stats = hasattr(L, "solo_split_snap_stats")
         if self.can_snap_stats:
             L.solo_split_snap_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        self.can_snap_dedup = hasattr(L, "solo_split_snap_dedup_stats")
+        if self.can_snap_dedup:
+            L.solo_split_snap_dedup_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         self.can_progress = False
         self.n_embd_vis = 0
 
@@ -442,9 +445,17 @@ class SplitEngine:
             return {}
         s = (ctypes.c_long * 9)()
         self.L.solo_split_snap_stats(self.h, s)
-        return dict(zip(("requests", "seq_hits", "snapshot_hits", "periodic_hits", "misses",
-                         "evictions", "periodic_evictions", "end_evictions", "reused_tokens"),
-                        (int(x) for x in s)))
+        out = dict(zip(("requests", "seq_hits", "snapshot_hits", "periodic_hits", "misses",
+                        "evictions", "periodic_evictions", "end_evictions", "reused_tokens"),
+                       (int(x) for x in s)))
+        if self.can_snap_dedup:
+            d = (ctypes.c_long * 13)()
+            self.L.solo_split_snap_dedup_stats(self.h, d)
+            out["dedup"] = dict(zip(("saves", "save_hits", "save_misses", "hash_dups", "materialize",
+                                     "materialize_merges", "allocs", "alloc_fails", "frees", "bytes_live",
+                                     "bytes_alloc_total", "bytes_free_total", "live_buffers"),
+                                    (int(x) for x in d)))
+        return out
 
     def kv(self):
         return None

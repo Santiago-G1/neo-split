@@ -24,6 +24,8 @@ enum QType : uint32_t {
     T_BF16 = 30,
     // lane-sliced re-arrangements of Q4_K/Q5_K/Q6_K/IQ4_XS made at load (ls.cuh); not file types
     T_Q4L = 112,
+    // Q4_0 lane-sliced at load for the MTP draft block (same bytes per row; 2x 32-value blocks per lane)
+    T_Q40L = 124,
     T_Q5L = 113,
     T_Q6L = 114,
     T_I4L = 123,
@@ -78,6 +80,7 @@ inline QInfo qinfo(uint32_t t) {
         case T_IQ4_NL: return {32, 18, "IQ4_NL"};
         case T_IQ1_M: return {256, 56, "IQ1_M"};
         case T_Q4L: return {256, 144, "Q4L"};
+        case T_Q40L: return {256, 144, "Q40L"};
         case T_Q5L: return {256, 176, "Q5L"};
         case T_Q6L: return {256, 210, "Q6L"};
         case T_I4L: return {256, 136, "I4L"};

@@ -106,6 +106,8 @@ public:
     void mtp_catchup(const int* toks, int n, int pos0);
     void mtp_draft(int tok, int pos, int step);
     void mtp_reset();
+    void set_draft_head(int on);          // use the quantized draft head when present
+    bool draft_head_is_q5() const;        // the draft head is a Q5L copy
     // sample rows of the last call's logits on the GPU (tok: ids; top_p: top probability at temperature 1)
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
     void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);

@@ -6,6 +6,7 @@
 #include "scratch.h"
 #include "dequant.cuh"
 #include "dot.cuh"
+#include "ls.cuh"
 #include "util.h"
 #include "q8l.cuh"
 #include "hctail.cuh"
@@ -2993,8 +2994,77 @@ void router_topk(const float* logits, int* ids, float* w, int T, int n_expert, i
     k_router_topk<<<T, 256, 0, st>>>(logits, ids, w, n_expert, n_used);
 }
 
+
+// Q40L draft experts: T=1 gate/up, one token, lane-sliced Q4_0 rows.
+__device__ __forceinline__ float q40l_dot_ops(const LSRow<T_Q4L>& s, uint32_t sc, const float* xs, const I4Tab& tb) {
+    const float d0 = __half2float(*(const __half*)&sc);
+    const float d1 = __half2float(*((const __half*)&sc + 1));
+    float acc = 0.f;
+#pragma unroll
+    for (int g8 = 0; g8 < 8; ++g8) {
+        float xv[1][8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) xv[0][k] = xs[g8 * 8 + k];
+        uint32_t w0, w1;
+        ls_g8<T_Q4L>(s, g8, tb, w0, w1);
+        float sq[1], sx[1];
+        qdot8<1>(w0, w1, MAGIC, xv, sq);
+        xsum8<1>(xv, sx);
+        acc += (g8 < 4 ? d0 : d1) * (sq[0] - 8.f * sx[0]);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ void q40l_load_ops(const uint8_t* p, int lane, LSRow<T_Q4L>& s, uint32_t& sc) {
+    const uint4 a = *(const uint4*)(p + lane * 16);
+    const uint4 b = *(const uint4*)(p + 512 + lane * 16);
+    s.q[0]=a.x; s.q[1]=a.y; s.q[2]=a.z; s.q[3]=a.w;
+    s.q[4]=b.x; s.q[5]=b.y; s.q[6]=b.z; s.q[7]=b.w;
+    sc = *(const uint32_t*)(p + 1024 + lane * 4);
+}
+
+__global__ void __launch_bounds__(128) k_moe_gu_q40l(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
+                                                    size_t rb, int M, const float* __restrict__ x,
+                                                    const int* __restrict__ ids, float* __restrict__ h, int nunits) {
+    const int lane = threadIdx.x & 31, gw = blockIdx.x * 4 + (threadIdx.x >> 5), nw = gridDim.x * 4;
+    float xs[64];
+    const float4* xp = (const float4*)(x + lane * 64);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float4 v = __ldg(xp + i);
+        xs[4 * i] = v.x; xs[4 * i + 1] = v.y; xs[4 * i + 2] = v.z; xs[4 * i + 3] = v.w;
+    }
+    const I4Tab tb = i4_tab();
+    for (int u = gw; u < nunits; u += nw) {
+        const int ts = u / M, r = u % M, e = ids[ts];
+        const uint8_t* pg = Wg + ((size_t)e * M + r) * rb;
+        const uint8_t* pu = Wu + ((size_t)e * M + r) * rb;
+        LSRow<T_Q4L> sg, su;
+        uint32_t scg = 0, scu = 0;
+        q40l_load_ops(pg, lane, sg, scg);
+        q40l_load_ops(pu, lane, su, scu);
+        float gv = q40l_dot_ops(sg, scg, xs, tb);
+        float uv = q40l_dot_ops(su, scu, xs, tb);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            gv += __shfl_xor_sync(0xffffffffu, gv, o);
+            uv += __shfl_xor_sync(0xffffffffu, uv, o);
+        }
+        if (lane == 0) h[(size_t)ts * M + r] = silu(gv) * uv;
+    }
+}
+
 void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float* h, int T, int n_used,
                  cudaStream_t st) {
+    if (g.type == T_Q40L) {
+        if (u.type != T_Q40L || T != 1 || n_used != 8 || g.K != 2048 || g.row_bytes != 1152)
+            throw std::runtime_error("moe: Q40L gate/up expects T=1, top-8, K=2048");
+        const int nunits = (int)g.M * T * n_used;
+        const int blocks = std::min(MOE_BLOCKS, (nunits + 3) / 4);
+        k_moe_gu_q40l<<<blocks, 128, 0, st>>>(g.d, u.d, g.row_bytes, (int)g.M, x, ids, h, nunits);
+        CK(cudaGetLastError());
+        return;
+    }
     if (g.type == T_I3L8 && g.K == 2048) {  // round 4 default: gate/up packed with 8-slice chunks
         if (u.type != T_I3L8 || n_used != 8) throw std::runtime_error("moe: I3L8 gate/up");
         const int per = (8 * (int)g.M + XE_BPT * XE_NW - 1) / (XE_BPT * XE_NW);
