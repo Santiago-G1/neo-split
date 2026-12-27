@@ -641,6 +641,27 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         fprintf(stderr, "solo: %zu IQ2 / IQ3_XXS expert matrices (%.2f GB) in D2L, every row checked (%.1f s)\n", nm,
                 nb / 1e9, now_s() - t0);
     }
+    // I4L (ls.cuh): IQ4_XS expert gate/up (K = 2048) lane-sliced for the slice-owned prompt GEMM and
+    // per-token decode kernels. Lossless layout; ls_repack verifies the first and last 32 rows.
+    if (env_int("SOLO_MOE_I4L", 1) && !env_int("SOLO_MOE_GROUPED", 0)) {
+        const double t0 = now_s();
+        size_t nb = 0, nm = 0;
+        auto ends = [](const std::string& a, const char* b) {
+            const size_t n = strlen(b);
+            return a.size() >= n && a.compare(a.size() - n, n, b) == 0;
+        };
+        for (auto& kv : dev) {
+            const std::string& n = kv.first;
+            const GTensor& t = G.need(n);
+            if (t.type != T_IQ4_XS || t.ne[0] != 2048) continue;
+            if (!ends(n, "ffn_gate_exps.weight") && !ends(n, "ffn_up_exps.weight")) continue;
+            ls_t[n] = ls_repack(t.type, (uint8_t*)kv.second, t.ne[0], t.ne[1] * t.ne[2], im->st);
+            nb += t.nbytes;
+            ++nm;
+        }
+        fprintf(stderr, "solo: %zu IQ4_XS expert matrices (%.2f GB) in I4L, %.1f s\n", nm, nb / 1e9,
+                now_s() - t0);
+    }
     auto W = [&](const std::string& n) {
         DW w = to_dw(G.need(n), dev.at(n));
         const auto it = ls_t.find(n);

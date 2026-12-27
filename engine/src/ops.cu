@@ -3054,8 +3054,98 @@ __global__ void __launch_bounds__(128) k_moe_gu_q40l(const uint8_t* __restrict__
     }
 }
 
+// I4L gate/up decode: expert rows are lane-sliced IQ4_XS (K = 2048). T=1 path shares the
+// 64-value token slice in shared memory and computes two rows per warp; T>1 loads x per token.
+__device__ __forceinline__ void i4l_dot_quad(const LSRow<T_I4L>& g0, const LSRow<T_I4L>& u0,
+                                             const LSRow<T_I4L>& g1, const LSRow<T_I4L>& u1,
+                                             const float* shx, int lane, const I4Tab& tb, float& rg0, float& ru0,
+                                             float& rg1, float& ru1) {
+    const float* xp = shx + lane;
+    float ag0[2][2] = {}, au0[2][2] = {}, ag1[2][2] = {}, au1[2][2] = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const uint32_t bg0 = i4_look4(tb, g0.q[j] >> (16 * hh));
+            const uint32_t bu0 = i4_look4(tb, u0.q[j] >> (16 * hh));
+            const uint32_t bg1 = i4_look4(tb, g1.q[j] >> (16 * hh));
+            const uint32_t bu1 = i4_look4(tb, u1.q[j] >> (16 * hh));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float xv = xp[(8 * j + 4 * hh + k) * 32];
+                const uint32_t sel = 0x7540u + k;
+                const float vg0 = __uint_as_float(SOLO_PRMT(bg0, LS_MAGIC, sel)) - (8388608.0f + 128.0f);
+                const float vu0 = __uint_as_float(SOLO_PRMT(bu0, LS_MAGIC, sel)) - (8388608.0f + 128.0f);
+                const float vg1 = __uint_as_float(SOLO_PRMT(bg1, LS_MAGIC, sel)) - (8388608.0f + 128.0f);
+                const float vu1 = __uint_as_float(SOLO_PRMT(bu1, LS_MAGIC, sel)) - (8388608.0f + 128.0f);
+                const int a = j / 4, b = k & 1;
+                ag0[a][b] = fmaf(vg0, xv, ag0[a][b]);
+                au0[a][b] = fmaf(vu0, xv, au0[a][b]);
+                ag1[a][b] = fmaf(vg1, xv, ag1[a][b]);
+                au1[a][b] = fmaf(vu1, xv, au1[a][b]);
+            }
+        }
+    }
+    auto fin = [&](const LSRow<T_I4L>& r, float a[2][2]) {
+        const float d = ls_i4_d(r.x, lane);
+        const float da = d * (float)((int)(r.x & 63) - 32);
+        const float db = d * (float)((int)((r.x >> 6) & 63) - 32);
+        return da * (a[0][0] + a[0][1]) + db * (a[1][0] + a[1][1]);
+    };
+    rg0 = fin(g0, ag0);
+    ru0 = fin(u0, au0);
+    rg1 = fin(g1, ag1);
+    ru1 = fin(u1, au1);
+}
+
+template <int WPB>
+__global__ void __launch_bounds__(WPB * 32) k_moe_gu_i4l_token(const uint8_t* __restrict__ Wg,
+                                                               const uint8_t* __restrict__ Wu, size_t rb, int M,
+                                                               const float* __restrict__ x, const int* __restrict__ ids,
+                                                               float* __restrict__ h, int n_used) {
+    __shared__ float shx[64 * 32];
+    const int lane = threadIdx.x & 31, j = threadIdx.x >> 5, t = blockIdx.y;
+    const float* xt = x + (size_t)t * 2048;
+    for (int e = (threadIdx.x >> 5); e < 64; e += (blockDim.x >> 5)) shx[e * 32 + lane] = xt[lane * 64 + e];
+    __syncthreads();
+    const int gw = blockIdx.x * WPB + j, nw = gridDim.x * WPB;
+    const int upr = M / 2, nunits = n_used * upr;
+    const I4Tab tb = i4_tab();
+    for (int u = gw; u < nunits; u += nw) {
+        const int ts = t * n_used + u / upr, r0 = (u % upr) * 2, e = ids[ts];
+        const size_t ro0 = ((size_t)e * M + r0) * rb, ro1 = ro0 + rb;
+        LSRow<T_I4L> g0, u0, g1, u1;
+        ls_load<T_I4L>(Wg + ro0, lane, g0);
+        ls_load<T_I4L>(Wu + ro0, lane, u0);
+        ls_load<T_I4L>(Wg + ro1, lane, g1);
+        ls_load<T_I4L>(Wu + ro1, lane, u1);
+        float rg0, ru0, rg1, ru1;
+        i4l_dot_quad(g0, u0, g1, u1, shx, lane, tb, rg0, ru0, rg1, ru1);
+        rg0 = warp_sum(rg0);
+        ru0 = warp_sum(ru0);
+        rg1 = warp_sum(rg1);
+        ru1 = warp_sum(ru1);
+        if (lane == 0) {
+            h[(size_t)ts * M + r0] = silu(rg0) * ru0;
+            h[(size_t)ts * M + r0 + 1] = silu(rg1) * ru1;
+        }
+    }
+}
+
 void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float* h, int T, int n_used,
                  cudaStream_t st) {
+    if (g.type == T_I4L) {
+        // I4L gate/up (K=2048): one block row of 64-value slices, two output rows per warp;
+        // x is shared per token. Arithmetic is the lane-sliced I4L dot (PPL checked at 4.8067).
+        if (u.type != T_I4L || g.K != 2048 || g.row_bytes % 4 || (int)g.M % 2 || T <= 0 || n_used <= 0)
+            throw std::runtime_error("moe: I4L gate/up expects K=2048, matching gate/up, even M");
+        const int M = (int)g.M;
+        const int units = n_used * (M / 2);
+        const int blocks = std::min(112, (units + 7) / 8);
+        k_moe_gu_i4l_token<8><<<dim3(blocks, T), 256, 0, st>>>(g.d, u.d, g.row_bytes, M, x, ids, h, n_used);
+        CK(cudaGetLastError());
+        return;
+    }
     if (g.type == T_Q40L) {
         if (u.type != T_Q40L || T != 1 || n_used != 8 || g.K != 2048 || g.row_bytes != 1152)
             throw std::runtime_error("moe: Q40L gate/up expects T=1, top-8, K=2048");
