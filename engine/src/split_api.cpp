@@ -6,6 +6,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <unordered_map>
 #include <condition_variable>
@@ -72,17 +73,28 @@ struct SnapStats {
     std::atomic<unsigned long long> allocs{0}, alloc_fails{0}, frees{0};
     std::atomic<unsigned long long> bytes_live{0}, bytes_alloc_total{0}, bytes_free_total{0};
     std::atomic<unsigned long long> live{0};  // live shared state identities (host-backed or hot-only)
+    std::atomic<unsigned long long> kv_share_hits{0}, kv_share_misses{0}, kv_evicts{0};
+    std::atomic<unsigned long long> cross_hits{0}, cross_bytes{0};
 };
 
 struct SplitCtx;
+struct KvShared;
 struct SplitShared {
+    SplitShared() {
+        kv_used[0].store(0, std::memory_order_relaxed);
+        kv_used[1].store(0, std::memory_order_relaxed);
+    }
     std::unique_ptr<Model> a, b;
     std::mutex mu;
     std::shared_ptr<Vision> vis;
     int slots = 1;
     SplitCtx* handles[2] = {nullptr, nullptr};
     std::unordered_map<SnapKey, std::weak_ptr<SnapBuf>, SnapKeyHash> snap_pool;
+    // K/V backups are shared through per-prefix objects as well: one (hash) object holds both stages.
+    std::unordered_map<SnapKey, std::weak_ptr<KvShared>, SnapKeyHash> kv_pool;
     SnapStats snap_stats;
+    size_t kv_budget_stage[2] = {0, 0};
+    std::atomic<size_t> kv_used[2];
     // GPU1 state is slow to restore over PCIe Gen2 x4; each slot keeps a small LRU of B snapshot states in free VMM pages.
     uint8_t* b_stage[2][kHotB] = {};
     cudaStream_t b_copy[2] = {nullptr, nullptr};
@@ -104,7 +116,14 @@ struct SnapKV {
     std::vector<uint8_t> valid_pk;  // one bit per complete 4-token block whose pooled indexer key is still valid
     std::vector<PKChunk> pk_chunks; // host copies of complete indexer-key blocks overwritten since the snapshot
     size_t bytes = 0;
-    void drop() { valid.clear(); chunks.clear(); valid_pk.clear(); pk_chunks.clear(); bytes = 0; }
+    uint8_t device_ok = 0;  // bit per worker: rows [0,pos) are complete in that worker's device K/V
+    void drop() { valid.clear(); chunks.clear(); valid_pk.clear(); pk_chunks.clear(); bytes = 0; device_ok = 0; }
+};
+struct KvShared {
+    std::atomic<uint8_t> ok{0};
+    SnapKV s[2];
+    SplitShared* sh = nullptr;
+    size_t pos = 0;
 };
 
 static inline bool kv_bit(const std::vector<uint8_t>& v, size_t p) {
@@ -206,9 +225,9 @@ struct SplitCtx {
     bool salt_valid = false;
     // K/V rows of prompt snapshots: only rows overwritten after the snapshot are copied to host RAM.
     bool snap_kv = false;
-    size_t kv_bits = 0, kv_token_a = 0, kv_token_b = 0, kv_budget = 0;
-    std::vector<SnapKV> kv_a, kv_b;
-    std::unique_ptr<std::atomic<uint8_t>[]> kv_ok;
+    bool snap_kv_share = true;  // share K/V backups between workers by prefix hash
+    size_t kv_bits = 0, kv_token_a = 0, kv_token_b = 0;
+    std::vector<std::shared_ptr<KvShared>> kv_ref;
     bool snap_time = false;
     double snap_before_s = 0, snap_restore_s = 0, snap_save_s = 0;
     unsigned long long snap_before_calls = 0, snap_restore_calls = 0, snap_save_calls = 0, snap_rows = 0;
@@ -348,6 +367,108 @@ struct SplitCtx {
     float* pbuf[2] = {nullptr, nullptr};  // pinned residual, two chunks in flight
     int hc = 0, batch = 0;
 };
+
+static inline SnapKey kv_make_key(const Hash128& h) { return SnapKey{h.a, h.b, 2}; }
+
+static inline KvShared* slot_kv(SplitCtx* c, int slot) {
+    return slot >= 0 && slot < (int)c->kv_ref.size() ? c->kv_ref[slot].get() : nullptr;
+}
+static inline SnapKV& slot_kv_stage(SplitCtx* c, int slot, bool stage_a) {
+    return slot_kv(c, slot)->s[stage_a ? 0 : 1];
+}
+static inline bool slot_kv_ok(SplitCtx* c, int slot) {
+    if (!c->snap_kv) return true;
+    KvShared* k = slot_kv(c, slot);
+    return k && k->ok.load(std::memory_order_relaxed) != 0;
+}
+static inline size_t kv_used_stage(SplitCtx* c, bool stage_a) {
+    return c->sh->kv_used[stage_a ? 0 : 1].load(std::memory_order_relaxed);
+}
+
+static std::shared_ptr<KvShared> kv_obj_new(SplitCtx* c) {
+    SplitShared* sh = c->sh.get();
+    auto obj = std::shared_ptr<KvShared>(new KvShared(), [sh](KvShared* k) {
+        for (int st = 0; st < 2; ++st) {
+            if (k->s[st].bytes)
+                sh->kv_used[st].fetch_sub(k->s[st].bytes, std::memory_order_relaxed);
+        }
+        delete k;
+    });
+    obj->sh = sh;
+    return obj;
+}
+static void kv_obj_release(SplitShared& sh, KvShared* obj) {
+    if (!obj) return;
+    for (int st = 0; st < 2; ++st) {
+        const size_t b = obj->s[st].bytes;
+        if (b) sh.kv_used[st].fetch_sub(b, std::memory_order_relaxed);
+        obj->s[st].drop();
+    }
+}
+static std::shared_ptr<KvShared> kv_pool_find(SplitCtx* c, const Hash128& h) {
+    if (!c->snap_kv_share) return nullptr;
+    auto& pool = c->sh->kv_pool;
+    auto it = pool.find(kv_make_key(h));
+    if (it == pool.end()) return nullptr;
+    auto p = it->second.lock();
+    if (!p || p->ok.load(std::memory_order_relaxed) == 0) { pool.erase(it); return nullptr; }
+    return p;
+}
+static void kv_pool_prune(SplitCtx* c) {
+    auto& pool = c->sh->kv_pool;
+    for (auto it = pool.begin(); it != pool.end();) {
+        if (it->second.expired()) it = pool.erase(it);
+        else ++it;
+    }
+}
+static void kv_pool_insert(SplitCtx* c, const Hash128& h, const std::shared_ptr<KvShared>& obj) {
+    if (!c->snap_kv_share || !obj) return;
+    auto& pool = c->sh->kv_pool;
+    pool[kv_make_key(h)] = obj;
+    if (pool.size() > (size_t)c->sh->slots * (size_t)c->snap_n * 4 + 16) kv_pool_prune(c);
+}
+static void kv_mark_dead_obj(SplitCtx* actor, KvShared* obj, bool periodic) {
+    if (!obj) return;
+    if (obj->ok.exchange(0, std::memory_order_relaxed) == 0) return;
+    ++actor->snap_evictions;
+    if (periodic) ++actor->snap_periodic_evictions; else ++actor->snap_end_evictions;
+    ++actor->sh->snap_stats.kv_evicts;
+    kv_obj_release(*actor->sh, obj);
+}
+
+static uint8_t kv_object_workers(SplitShared& sh, KvShared* obj) {
+    uint8_t mask = 0;
+    for (int hh = 0; hh < sh.slots; ++hh) {
+        SplitCtx* o = sh.handles[hh];
+        if (!o) continue;
+        for (int i = 0; i < (int)o->kv_ref.size(); ++i)
+            if (o->kv_ref[i].get() == obj) { mask |= (uint8_t)(1u << o->slot); break; }
+    }
+    return mask;
+}
+
+// When every worker that references this backup has complete rows in its device K/V again, the host
+// chunks are redundant for this stage: compact back to the valid-bitmap-only form.
+static void kv_maybe_compact(SplitCtx* c, bool stage_a, KvShared* obj) {
+    if (!obj || obj->ok.load(std::memory_order_relaxed) == 0) return;
+    const int st = stage_a ? 0 : 1;
+    SnapKV& kv = obj->s[st];
+    const uint8_t refs = kv_object_workers(*c->sh, obj);
+    if (!refs || (kv.device_ok & refs) != refs) return;
+    if (c->snap_dedup_debug)
+        fprintf(stderr, "solo_kvshare: compact worker=%d stage=%c pos=%zu bytes=%zu refs=%u dev=%u\n",
+                c->slot, stage_a ? 'A' : 'B', obj->pos, kv.bytes, (unsigned)refs, (unsigned)kv.device_ok);
+    if (kv.bytes) c->sh->kv_used[st].fetch_sub(kv.bytes, std::memory_order_relaxed);
+    kv.chunks.clear();
+    kv.pk_chunks.clear();
+    kv.bytes = 0;
+    const size_t bytes = (c->kv_bits + 7) / 8;
+    const size_t pbytes = ((size_t)c->kv_bits / 4 + 1 + 7) / 8;
+    kv.valid.assign(bytes, 0);
+    kv.valid_pk.assign(pbytes, 0);
+    for (size_t p = 0; p < obj->pos; ++p) kv_set_bit(kv.valid, p, true);
+    for (size_t b = 0; b < obj->pos / 4; ++b) kv_set_bit(kv.valid_pk, b, true);
+}
 
 static inline void select_ctx_slot(SplitCtx* c) {
     if (c->sh->slots > 1) {
@@ -571,11 +692,7 @@ static void snap_invalidate_slot(SplitCtx* h, int i) {
     h->snap_periodic[i] = 0;
     if (i < (int)h->snap_bad.size()) h->snap_bad[i] = 1;
     h->snap_ts[i] = 0;
-    if (h->snap_kv && h->kv_ok) {
-        h->kv_a[i].drop();
-        h->kv_b[i].drop();
-        h->kv_ok[i].store(0, std::memory_order_relaxed);
-    }
+    if (i >= 0 && i < (int)h->kv_ref.size()) h->kv_ref[i].reset();
 }
 
 static void materialize_stage_host(SplitCtx* c, int h, int r, bool stage_a) {
@@ -673,17 +790,13 @@ static void drop_snapshot_slot(SplitCtx* h, int i) {
     h->snap_periodic[i] = 0;
     if (i < (int)h->snap_bad.size()) h->snap_bad[i] = 1;
     h->snap_ts[i] = 0;
-    if (h->snap_kv && h->kv_ok) {
-        h->kv_a[i].drop();
-        h->kv_b[i].drop();
-        h->kv_ok[i].store(0, std::memory_order_relaxed);
-    }
+    if (i >= 0 && i < (int)h->kv_ref.size()) h->kv_ref[i].reset();
 }
 static int keep_len_for_slot(SplitCtx* h) {
     int keep = h->pos;
-    if (h->snap_kv && h->snap_n > 0 && h->kv_ok)
+    if (h->snap_kv && h->snap_n > 0)
         for (int i = 0; i < h->snap_n; ++i)
-            if (h->snap_pos[i] != (size_t)-1 && h->kv_ok[i].load(std::memory_order_relaxed))
+            if (h->snap_pos[i] != (size_t)-1 && slot_kv_ok(h, i))
                 keep = std::max(keep, (int)h->snap_pos[i]);
     return keep;
 }
@@ -748,157 +861,216 @@ static void ensure_shared_kv(SplitCtx* c, size_t target) {
 }
 
 static void kv_mark_dead(SplitCtx* c, bool stage_a, int slot) {
-    ++c->snap_evictions;
-    if (slot < c->snap_period_n) ++c->snap_periodic_evictions; else ++c->snap_end_evictions;
+    KvShared* obj = slot_kv(c, slot);
+    if (!obj) return;
     if (c->snap_debug)
         fprintf(stderr, "solo_snap: kv_dead stage=%c slot=%d pos=%lld bytes=%zu\n", stage_a ? 'A' : 'B', slot,
-                (long long)c->snap_pos[slot], (stage_a ? c->kv_a : c->kv_b)[slot].bytes);
-    c->kv_ok[slot].store(0, std::memory_order_relaxed);
-    auto& kvs = stage_a ? c->kv_a : c->kv_b;
-    kvs[slot].drop();
+                (long long)c->snap_pos[slot], obj->s[stage_a ? 0 : 1].bytes);
+    kv_mark_dead_obj(c, obj, slot < c->snap_period_n);
 }
 
-static void kv_append(SnapKV& kv, int pos, const uint8_t* data, int n, size_t rb) {
+static void kv_append(SplitCtx* c, bool stage_a, SnapKV& kv, int pos, const uint8_t* data, int n, size_t rb) {
     const size_t add = (size_t)n * rb;
     if (!add) return;
     auto buf = std::make_shared<std::vector<uint8_t>>(data, data + add);
     kv.chunks.push_back({pos, buf, 0, add});
     kv.bytes += add;
+    kv.device_ok &= (uint8_t)~(1u << c->slot);
+    c->sh->kv_used[stage_a ? 0 : 1].fetch_add(add, std::memory_order_relaxed);
 }
 
-static void kv_append_shared(SnapKV& kv, int pos, const std::shared_ptr<std::vector<uint8_t>>& buf,
-                             size_t off, int n, size_t rb) {
+static void kv_append_shared(SplitCtx* c, bool stage_a, SnapKV& kv, int pos,
+                             const std::shared_ptr<std::vector<uint8_t>>& buf, size_t off, int n, size_t rb) {
     if (n <= 0) return;
-    kv.chunks.push_back({pos, buf, off, (size_t)n * rb});
-    kv.bytes += (size_t)n * rb;
+    const size_t add = (size_t)n * rb;
+    kv.chunks.push_back({pos, buf, off, add});
+    kv.bytes += add;
+    kv.device_ok &= (uint8_t)~(1u << c->slot);
+    c->sh->kv_used[stage_a ? 0 : 1].fetch_add(add, std::memory_order_relaxed);
 }
-
 
 static size_t kv_stage_used(SplitCtx* c, bool stage_a) {
-    auto& kvs = stage_a ? c->kv_a : c->kv_b;
-    size_t t = 0;
-    for (const auto& kv : kvs) t += kv.bytes;
-    return t;
+    return c->sh->kv_used[stage_a ? 0 : 1].load(std::memory_order_relaxed);
 }
 
-// The backup budget is global per stage: evict the oldest live snapshots (they stop being reusable) to fit.
-// Periodic copies are evicted before end-of-prompt snapshots: the latter are what a conversation continues from.
-static void kv_make_room(SplitCtx* c, bool stage_a, size_t need, int keep_slot, int protect_slot = -1) {
-    auto& kvs = stage_a ? c->kv_a : c->kv_b;
-    while (kv_stage_used(c, stage_a) + need > c->kv_budget) {
-        int oldest = -1;
-        uint64_t ts = ~0ull;
-        for (int pass = 0; pass < 2 && oldest < 0; ++pass) {
-            for (int i = 0; i < c->snap_n; ++i) {
-                if (i == keep_slot || i == protect_slot) continue;
-                if (!c->kv_ok[i].load(std::memory_order_relaxed) || kvs[i].bytes == 0) continue;
-                if (pass == 0 && !c->snap_periodic[i]) continue;
-                if (c->snap_ts[i] < ts) { ts = c->snap_ts[i]; oldest = i; }
+// Evict the oldest live snapshot backup objects (unique objects across every worker) until `need`
+// bytes fit in the stage's global budget. Periodic snapshots go first: end-of-prompt state is what a
+// conversation continues from. Objects protected by keep_slot/protect_slot/protect_extra are skipped.
+static void kv_make_room(SplitCtx* c, bool stage_a, size_t need, int keep_slot, int protect_slot = -1,
+                         KvShared* protect_extra = nullptr) {
+    SplitShared& sh = *c->sh;
+    const int st = stage_a ? 0 : 1;
+    KvShared* keep_obj = keep_slot >= 0 ? slot_kv(c, keep_slot) : nullptr;
+    KvShared* protect_obj = protect_extra ? protect_extra
+                                          : (protect_slot >= 0 ? slot_kv(c, protect_slot) : nullptr);
+    const size_t budget = sh.kv_budget_stage[st];
+    while (sh.kv_used[st].load(std::memory_order_relaxed) + need > budget) {
+        struct Cand { KvShared* obj; uint64_t ts; bool all_periodic; };
+        std::vector<Cand> cand;
+        for (int hh = 0; hh < sh.slots; ++hh) {
+            SplitCtx* o = sh.handles[hh];
+            if (!o) continue;
+            for (int i = 0; i < o->snap_n; ++i) {
+                if (o->snap_pos[i] == (size_t)-1) continue;
+                KvShared* obj = slot_kv(o, i);
+                if (!obj || obj->ok.load(std::memory_order_relaxed) == 0) continue;
+                if (obj == keep_obj || obj == protect_obj) continue;
+                if (obj->s[st].bytes == 0) continue;
+                int k = -1;
+                for (int q = 0; q < (int)cand.size(); ++q) if (cand[q].obj == obj) { k = q; break; }
+                const bool per = o->snap_periodic[i] != 0;
+                if (k < 0) cand.push_back({obj, o->snap_ts[i], per});
+                else {
+                    cand[k].all_periodic = cand[k].all_periodic && per;
+                    cand[k].ts = std::min(cand[k].ts, o->snap_ts[i]);
+                }
             }
         }
-        if (oldest < 0) break;
-        kv_mark_dead(c, stage_a, oldest);
+        int pick = -1;
+        for (int pass = 0; pass < 2 && pick < 0; ++pass)
+            for (int k = 0; k < (int)cand.size(); ++k) {
+                if (pass == 0 && !cand[k].all_periodic) continue;
+                if (pick < 0 || cand[k].ts < cand[pick].ts) pick = k;
+            }
+        if (pick < 0) break;
+        kv_mark_dead_obj(c, cand[pick].obj, cand[pick].all_periodic);
     }
 }
 
 // Before a stage writes K/V rows [pos0, pos0+n), copy rows that live snapshots still need into their host backups.
-static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1);
+static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1,
+                            KvShared* protect_extra = nullptr);
 
 // Blocks b with completion token 4b+3 in [b0,b1) are overwritten by an indexer update. Complete blocks of a snapshot
 // (4b+3 < snap_pos) keep their pooled keys; an open tail block is covered by the raw ring in the snapshot state.
-static void pk_before_write_blocks(SplitCtx* c, bool stage_a, int b0, int b1, int protect_slot = -1) {
+static void pk_before_write_blocks(SplitCtx* c, bool stage_a, int b0, int b1, int protect_slot = -1,
+                                   KvShared* protect_extra = nullptr) {
     if (!c->snap_kv || c->snap_n <= 0 || b1 <= b0) return;
     Model* m = stage_a ? c->a : c->b;
     const size_t pb = m->idx_block_bytes();
     if (!pb) return;
-    auto& kvs = stage_a ? c->kv_a : c->kv_b;
+    const int st = stage_a ? 0 : 1;
+    const size_t budget = c->sh->kv_budget_stage[st];
+    KvShared* protect_obj = protect_extra ? protect_extra
+                                          : (protect_slot >= 0 ? slot_kv(c, protect_slot) : nullptr);
+    struct Obj { KvShared* obj; int rep; };
+    std::vector<Obj> objs;
     for (int i = 0; i < c->snap_n; ++i) {
-        if (i == protect_slot) continue;
-        if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
-        const size_t sp = c->snap_pos[i];
-        if (sp == (size_t)-1) continue;
-        const int nb = (int)(sp / 4);  // complete 4-token blocks in the snapshot
+        if (c->snap_pos[i] == (size_t)-1 || !slot_kv_ok(c, i)) continue;
+        KvShared* obj = slot_kv(c, i);
+        if (!obj || obj == protect_obj) continue;
+        bool seen = false;
+        for (const auto& o : objs) if (o.obj == obj) { seen = true; break; }
+        if (!seen) objs.push_back({obj, i});
+    }
+    for (const auto& o : objs) {
+        KvShared* obj = o.obj;
+        SnapKV& kv = obj->s[st];
+        const size_t sp = c->snap_pos[o.rep];
+        const int nb = (int)(sp / 4);
         const int lo = std::max(0, b0), hi = std::min(b1, nb);
         if (lo >= hi) continue;
-        SnapKV& kv = kvs[i];
-        if (kv.valid_pk.size() < ((size_t)c->kv_bits / 4 + 1 + 7) / 8) kv.valid_pk.assign(((size_t)c->kv_bits / 4 + 1 + 7) / 8, 0);
+        // The write is about to overwrite pooled keys this snapshot needs, even if those rows were
+        // already backed up by the other worker: that worker's device no longer holds them.
+        kv.device_ok &= (uint8_t)~(1u << c->slot);
+        const size_t need_pk = ((size_t)c->kv_bits / 4 + 1 + 7) / 8;
+        if (kv.valid_pk.size() < need_pk) kv.valid_pk.assign(need_pk, 0);
         int b = lo;
         while (b < hi) {
             if (!kv_bit(kv.valid_pk, (size_t)b)) { ++b; continue; }
             int r = b + 1;
             while (r < hi && kv_bit(kv.valid_pk, (size_t)r)) ++r;
             const size_t add = (size_t)(r - b) * pb;
-            kv_make_room(c, stage_a, add, i, protect_slot);
-            if (kv_stage_used(c, stage_a) + add > c->kv_budget) { kv_mark_dead(c, stage_a, i); break; }
+            kv_make_room(c, stage_a, add, o.rep, protect_slot, protect_extra);
+            if (kv_stage_used(c, stage_a) + add > budget) { kv_mark_dead(c, stage_a, o.rep); break; }
             auto buf = std::make_shared<std::vector<uint8_t>>(add);
             m->idx_save_blocks(b, r, buf->data());
             kv.pk_chunks.push_back({b, buf, 0, add});
             kv.bytes += add;
+            kv.device_ok &= (uint8_t)~(1u << c->slot);
+            c->sh->kv_used[st].fetch_add(add, std::memory_order_relaxed);
             for (int q = b; q < r; ++q) kv_set_bit(kv.valid_pk, (size_t)q, false);
             b = r;
         }
     }
 }
 
-static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1) {
+static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot = -1,
+                                 KvShared* protect_extra = nullptr) {
     if (!c->snap_kv || c->snap_n <= 0 || n <= 0 || pos0 < 0) return;
     if (c->snap_max <= (size_t)pos0) return;  // no live snapshot needs rows from pos0 on
-    // Pooled indexer keys: idx_pool writes block b when token 4b+3 is seen, so [pos0, pos0+n) completes blocks
-    // [pos0/4, (pos0+n)/4). Back them up before the write loses the snapshot's keys.
+    const int st = stage_a ? 0 : 1;
+    const size_t budget = c->sh->kv_budget_stage[st];
     const int pb0 = pos0 / 4, pb1 = (pos0 + n) / 4;
-    if (pb1 > pb0) pk_before_write_blocks(c, stage_a, pb0, pb1, protect_slot);
+    if (pb1 > pb0) pk_before_write_blocks(c, stage_a, pb0, pb1, protect_slot, protect_extra);
     Model* m = stage_a ? c->a : c->b;
-    auto& kvs = stage_a ? c->kv_a : c->kv_b;
     const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
     if (!rb) return;
     const size_t a0 = (size_t)pos0, b0 = a0 + (size_t)n;
+    KvShared* protect_obj = protect_extra ? protect_extra
+                                          : (protect_slot >= 0 ? slot_kv(c, protect_slot) : nullptr);
+    struct WObj { KvShared* obj; int rep; };
+    std::vector<WObj> objs;
+    for (int i = 0; i < c->snap_n; ++i) {
+        const size_t sp = c->snap_pos[i];
+        if (sp == (size_t)-1 || !slot_kv_ok(c, i)) continue;
+        KvShared* obj = slot_kv(c, i);
+        if (!obj || obj == protect_obj) continue;
+        bool seen = false;
+        for (const auto& o : objs) if (o.obj == obj) { seen = true; break; }
+        if (!seen) objs.push_back({obj, i});
+    }
+    // A shared object can already have the row backed up by the other worker; this worker's device
+    // still loses it. Clear its device-valid bit for every snapshot whose rows this write touches.
+    for (const auto& o : objs) {
+        const size_t sp = c->snap_pos[o.rep];
+        if (sp != (size_t)-1 && sp > a0)
+            o.obj->s[st].device_ok &= (uint8_t)~(1u << c->slot);
+    }
     if (n == 1) {
-        std::vector<int> need;
-        for (int i = 0; i < c->snap_n; ++i) {
-            if (i == protect_slot) continue;
-            if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
-            if (c->snap_pos[i] == (size_t)-1 || c->snap_pos[i] <= a0) continue;
-            if (kv_bit(kvs[i].valid, a0)) need.push_back(i);
+        struct Need { KvShared* obj; int rep; };
+        std::vector<Need> need;
+        for (const auto& o : objs) {
+            const size_t sp = c->snap_pos[o.rep];
+            if (sp == (size_t)-1 || sp <= a0) continue;
+            if (kv_bit(o.obj->s[st].valid, a0)) need.push_back({o.obj, o.rep});
         }
-        kv_make_room(c, stage_a, rb, -1, protect_slot);
-        if (kv_stage_used(c, stage_a) + rb > c->kv_budget) { for (int i : need) kv_mark_dead(c, stage_a, i); return; }
+        if (need.empty()) return;
+        kv_make_room(c, stage_a, rb, -1, protect_slot, protect_extra);
+        if (kv_stage_used(c, stage_a) + rb > budget) {
+            for (const auto& x : need) kv_mark_dead(c, stage_a, x.rep);
+            return;
+        }
         std::vector<uint8_t> tmp(rb);
         m->kv_save_rows((int)a0, 1, tmp.data());
-        for (int i : need) {
-            if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
-            if (kv_stage_used(c, stage_a) + rb > c->kv_budget) { kv_mark_dead(c, stage_a, i); continue; }
-            kv_append(kvs[i], (int)a0, tmp.data(), 1, rb);
-            kv_set_bit(kvs[i].valid, a0, false);
+        for (const auto& x : need) {
+            if (!x.obj->ok.load(std::memory_order_relaxed)) continue;
+            if (kv_stage_used(c, stage_a) + rb > budget) { kv_mark_dead(c, stage_a, x.rep); continue; }
+            kv_append(c, stage_a, x.obj->s[st], (int)a0, tmp.data(), 1, rb);
+            kv_set_bit(x.obj->s[st].valid, a0, false);
         }
         return;
     }
-    // Fast path: copy every overwritten row once, then distribute it to all live snapshots that need it.
-    // The legacy per-snapshot loop below is kept as a fallback when the write would require evictions.
+    struct Act { KvShared* obj; int rep; size_t sp, end; };
+    std::vector<Act> acts;
     size_t need = 0, max_end = a0;
-    for (int i = 0; i < c->snap_n; ++i) {
-        if (i == protect_slot || !c->kv_ok[i].load(std::memory_order_relaxed)) continue;
-        const size_t sp = c->snap_pos[i];
+    for (const auto& o : objs) {
+        const size_t sp = c->snap_pos[o.rep];
         if (sp == (size_t)-1 || sp <= a0) continue;
         const size_t end = std::min(b0, sp);
+        if (end <= a0) continue;
+        acts.push_back({o.obj, o.rep, sp, end});
         for (size_t p = a0; p < end; ++p)
-            if (kv_bit(kvs[i].valid, p)) need += rb;
+            if (kv_bit(o.obj->s[st].valid, p)) need += rb;
         if (end > max_end) max_end = end;
     }
     if (need == 0) return;
-    if (kv_stage_used(c, stage_a) + need <= c->kv_budget) {
-        struct Act { int i; size_t end; };
-        std::vector<Act> acts;
+    if (kv_stage_used(c, stage_a) + need <= budget) {
         const size_t span = max_end - a0;
         std::vector<uint8_t> uni((span + 7) / 8, 0);
-        for (int i = 0; i < c->snap_n; ++i) {
-            if (i == protect_slot || !c->kv_ok[i].load(std::memory_order_relaxed)) continue;
-            const size_t sp = c->snap_pos[i];
-            if (sp == (size_t)-1 || sp <= a0) continue;
-            const size_t end = std::min(b0, sp);
-            acts.push_back({i, end});
-            for (size_t p = a0; p < end; ++p)
-                if (kv_bit(kvs[i].valid, p)) kv_set_bit(uni, p - a0, true);
-        }
+        for (const auto& ac : acts)
+            for (size_t p = a0; p < ac.end; ++p)
+                if (kv_bit(ac.obj->s[st].valid, p)) kv_set_bit(uni, p - a0, true);
         size_t p = 0;
         while (p < span) {
             if (!kv_bit(uni, p)) { ++p; continue; }
@@ -908,14 +1080,14 @@ static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int
             auto buf = std::make_shared<std::vector<uint8_t>>(add);
             m->kv_save_rows((int)(a0 + p), (int)len, buf->data());
             for (const auto& ac : acts) {
-                auto& kv = kvs[ac.i];
+                SnapKV& kv = ac.obj->s[st];
                 size_t q = p;
                 while (q < r) {
                     if (!kv_bit(kv.valid, a0 + q)) { ++q; continue; }
                     size_t q2 = q + 1;
                     while (q2 < r && kv_bit(kv.valid, a0 + q2)) ++q2;
                     const size_t sublen = q2 - q;
-                    kv_append_shared(kv, (int)(a0 + q), buf, (q - p) * rb, (int)sublen, rb);
+                    kv_append_shared(c, stage_a, kv, (int)(a0 + q), buf, (q - p) * rb, (int)sublen, rb);
                     for (size_t z = q; z < q2; ++z) kv_set_bit(kv.valid, a0 + z, false);
                     q = q2;
                 }
@@ -924,25 +1096,21 @@ static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int
         }
         return;
     }
-
-    for (int i = 0; i < c->snap_n; ++i) {
-        if (i == protect_slot) continue;
-        if (!c->kv_ok[i].load(std::memory_order_relaxed)) continue;
-        const size_t sp = c->snap_pos[i];
-        if (sp == (size_t)-1 || sp <= a0) continue;
-        const size_t end = std::min(b0, sp);
+    for (const auto& ac : acts) {
+        if (!ac.obj->ok.load(std::memory_order_relaxed)) continue;
+        SnapKV& kv = ac.obj->s[st];
         size_t p = a0;
-        while (p < end) {
-            if (!kv_bit(kvs[i].valid, p)) { ++p; continue; }
+        while (p < ac.end) {
+            if (!kv_bit(kv.valid, p)) { ++p; continue; }
             size_t r = p + 1;
-            while (r < end && kv_bit(kvs[i].valid, r)) ++r;
+            while (r < ac.end && kv_bit(kv.valid, r)) ++r;
             const size_t len = r - p, add = len * rb;
-            kv_make_room(c, stage_a, add, i, protect_slot);
-            if (kv_stage_used(c, stage_a) + add > c->kv_budget) { kv_mark_dead(c, stage_a, i); break; }
+            kv_make_room(c, stage_a, add, ac.rep, protect_slot, protect_extra);
+            if (kv_stage_used(c, stage_a) + add > budget) { kv_mark_dead(c, stage_a, ac.rep); break; }
             std::vector<uint8_t> tmp(add);
             m->kv_save_rows((int)p, (int)len, tmp.data());
-            kv_append(kvs[i], (int)p, tmp.data(), (int)len, rb);
-            for (size_t q = p; q < r; ++q) kv_set_bit(kvs[i].valid, q, false);
+            kv_append(c, stage_a, kv, (int)p, tmp.data(), (int)len, rb);
+            for (size_t q = p; q < r; ++q) kv_set_bit(kv.valid, q, false);
             p = r;
         }
     }
@@ -950,10 +1118,17 @@ static void kv_before_write_impl(SplitCtx* c, bool stage_a, int pos0, int n, int
 
 static void kv_restore_impl(SplitCtx* c, bool stage_a, int slot) {
     if (!c->snap_kv) return;
+    if (slot < 0 || slot >= (int)c->kv_ref.size()) return;
+    KvShared* obj = c->kv_ref[slot].get();
+    if (!obj || obj->ok.load(std::memory_order_relaxed) == 0) return;
+    SnapKV& kv = obj->s[stage_a ? 0 : 1];
     Model* m = stage_a ? c->a : c->b;
-    auto& kv = (stage_a ? c->kv_a : c->kv_b)[slot];
     const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
     if (!rb) return;
+    if (c->snap_dedup_debug)
+        fprintf(stderr, "solo_kvshare: restore worker=%d slot=%d stage=%c pos=%zu bytes=%zu refs=%u dev=%u\n",
+                c->slot, slot, stage_a ? 'A' : 'B', obj->pos, kv.bytes,
+                (unsigned)kv_object_workers(*c->sh, obj), (unsigned)kv.device_ok);
     for (size_t ci = 0; ci < kv.chunks.size(); ++ci) {
         KVChunk& ch = kv.chunks[ci];
         if (!ch.buf || ch.off > ch.buf->size() || ch.len > ch.buf->size() - ch.off) continue;
@@ -963,9 +1138,6 @@ static void kv_restore_impl(SplitCtx* c, bool stage_a, int slot) {
         m->kv_load_rows(ch.pos, n, ch.buf->data() + ch.off);
     }
     const size_t sp = c->snap_pos[slot];
-    if (kv.valid.size() < (c->kv_bits + 7) / 8) kv.valid.assign((c->kv_bits + 7) / 8, 0);
-    for (size_t p = 0; p < sp; ++p) kv_set_bit(kv.valid, p, true);
-    const size_t pbytes = ((size_t)c->kv_bits / 4 + 1 + 7) / 8;
     const size_t pb = m->idx_block_bytes();
     if (pb) {
         for (const PKChunk& ch : kv.pk_chunks) {
@@ -976,38 +1148,55 @@ static void kv_restore_impl(SplitCtx* c, bool stage_a, int slot) {
             m->idx_load_blocks(ch.b, ch.b + nb, ch.buf->data() + ch.off);
         }
     }
-    if (kv.valid_pk.size() < pbytes) kv.valid_pk.assign(pbytes, 0);
-    const int nb = (int)(sp / 4);
-    for (int b = 0; b < nb; ++b) kv_set_bit(kv.valid_pk, (size_t)b, true);
-    kv.chunks.clear();
-    kv.pk_chunks.clear();
-    kv.bytes = 0;
+    kv.device_ok |= (uint8_t)(1u << c->slot);
+    kv_maybe_compact(c, stage_a, obj);
 }
 
 static void kv_save_snapshot_impl(SplitCtx* c, int slot, size_t n) {
     if (!c->snap_kv) return;
     if ((size_t)n > c->snap_max) c->snap_max = (size_t)n;
-    const size_t bytes = (c->kv_bits + 7) / 8;
-    const size_t pbytes = ((size_t)c->kv_bits / 4 + 1 + 7) / 8;
-    for (int st = 0; st < 2; ++st) {
-        SnapKV& kv = (st == 0 ? c->kv_a : c->kv_b)[slot];
-        kv.chunks.clear();
-        kv.pk_chunks.clear();
-        kv.bytes = 0;
-        kv.valid.assign(bytes, 0);
-        kv.valid_pk.assign(pbytes, 0);
-        for (size_t p = 0; p < n; ++p) kv_set_bit(kv.valid, p, true);
-        for (size_t b = 0; b < n / 4; ++b) kv_set_bit(kv.valid_pk, b, true);
+    std::shared_ptr<KvShared> obj;
+    if (c->snap_kv_share) {
+        obj = kv_pool_find(c, c->snap_h[slot]);
+        if (obj) ++c->sh->snap_stats.kv_share_hits;
+        else ++c->sh->snap_stats.kv_share_misses;
     }
-    c->kv_ok[slot].store(1, std::memory_order_relaxed);
+    if (!obj) {
+        obj = kv_obj_new(c);
+        const size_t bytes = (c->kv_bits + 7) / 8;
+        const size_t pbytes = ((size_t)c->kv_bits / 4 + 1 + 7) / 8;
+        for (int st = 0; st < 2; ++st) {
+            SnapKV& kv = obj->s[st];
+            kv.chunks.clear();
+            kv.pk_chunks.clear();
+            kv.bytes = 0;
+            kv.valid.assign(bytes, 0);
+            kv.valid_pk.assign(pbytes, 0);
+            for (size_t p = 0; p < n; ++p) kv_set_bit(kv.valid, p, true);
+            for (size_t b = 0; b < n / 4; ++b) kv_set_bit(kv.valid_pk, b, true);
+        }
+        obj->pos = n;
+        obj->s[0].device_ok = obj->s[1].device_ok = (uint8_t)(1u << c->slot);
+        obj->ok.store(1, std::memory_order_relaxed);
+        if (c->snap_kv_share) kv_pool_insert(c, c->snap_h[slot], obj);
+    } else {
+        c->kv_ref[slot] = obj;
+        obj->s[0].device_ok |= (uint8_t)(1u << c->slot);
+        obj->s[1].device_ok |= (uint8_t)(1u << c->slot);
+        kv_maybe_compact(c, true, obj.get());
+        kv_maybe_compact(c, false, obj.get());
+        return;
+    }
+    c->kv_ref[slot] = obj;
 }
 
 static inline double snap_now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot) {
+static void kv_before_write(SplitCtx* c, bool stage_a, int pos0, int n, int protect_slot,
+                            KvShared* protect_extra) {
     const double t0 = c->snap_time ? snap_now_s() : 0.0;
-    kv_before_write_impl(c, stage_a, pos0, n, protect_slot);
+    kv_before_write_impl(c, stage_a, pos0, n, protect_slot, protect_extra);
     if (c->snap_time) {
         c->snap_before_s += snap_now_s() - t0;
         ++c->snap_before_calls;
@@ -1028,11 +1217,8 @@ static void kv_save_snapshot(SplitCtx* c, int slot, size_t n) {
 static void kv_prune_dead(SplitCtx* c) {
     if (!c->snap_kv) return;
     for (int i = 0; i < c->snap_n; ++i)
-        if (c->snap_pos[i] != (size_t)-1 && c->kv_ok[i].load(std::memory_order_relaxed) == 0) {
-            c->snap_pos[i] = (size_t)-1;
-            c->kv_a[i].drop();
-            c->kv_b[i].drop();
-        }
+        if (c->snap_pos[i] != (size_t)-1 && !slot_kv_ok(c, i))
+            drop_snapshot_slot(c, i);  // also releases the state backing retained for a dead snapshot
 }
 
 static void snap_save(SplitCtx* c, bool stage_a, int slot, const Hash128& hash) {
@@ -1175,6 +1361,147 @@ static void snap_restore_state(SplitCtx* c, bool stage_a, int slot) {
     m->activate();
     if (c->snap_host) m->load_state_async(src);  // caller synchronizes (A/B overlap in multi-slot)
     else m->load_state_dev(src);
+}
+
+static bool snap_state_available(SplitCtx* o, int slot) {
+    if (!o || slot < 0 || slot >= o->snap_n || o->snap_pos[slot] == (size_t)-1) return false;
+    if (!o->snap_direct) {
+        return snap_host_is_ok(o, true, slot) && snap_host_is_ok(o, false, slot);
+    }
+    bool ha = snap_host_is_ok(o, true, slot) && snap_host_data(o, true, slot);
+    bool hb = snap_host_is_ok(o, false, slot) && snap_host_data(o, false, slot);
+    if (!ha)
+        for (int r = 0; r < kHotA; ++r)
+            if (o->sh->a_hot_slot[o->slot][r] == slot && o->sh->a_stage[o->slot][r]) { ha = true; break; }
+    if (!hb)
+        for (int r = 0; r < kHotB; ++r)
+            if (o->sh->b_hot_slot[o->slot][r] == slot && o->sh->b_stage[o->slot][r]) { hb = true; break; }
+    return ha && hb;
+}
+
+// Prefer own snapshots on ties; a cross-worker restore is only offered when its K/V copy fits
+// the transfer budget and the owner still has both state halves backed.
+static bool snap_cross_allowed(SplitCtx* c, SplitCtx* o, int slot) {
+    if (!c || !o || c == o || c->sh->slots < 2 || !c->snap_kv || !c->snap_hash) return false;
+    if (!c->snap_direct || !o->snap_direct) return false;
+    static const bool enabled = env_int("SOLO_SNAP_CROSS", 1) != 0;
+    if (!enabled) return false;
+    const size_t pos = slot >= 0 && slot < o->snap_n ? o->snap_pos[slot] : (size_t)-1;
+    if (pos == (size_t)-1 || pos == 0) return false;
+    if (!slot_kv_ok(o, slot)) return false;
+    static const size_t limit = (size_t)std::max(0, env_int("SOLO_SNAP_CROSS_MAX_MB", 1024)) << 20;
+    const size_t cost = pos * (c->kv_token_a + c->kv_token_b) +
+                        (pos / 4) * (c->a->idx_block_bytes() + c->b->idx_block_bytes());
+    if (limit && cost > limit) return false;
+    return snap_state_available(o, slot);
+}
+
+static size_t snap_cross_required_tokens(SplitCtx* c, size_t pos) {
+    const size_t bytes = pos * (c->kv_token_a + c->kv_token_b) +
+                         (pos / 4) * (c->a->idx_block_bytes() + c->b->idx_block_bytes());
+    const size_t need = bytes / 1000000;  // ~1 token per MB of K/V copied, at the measured copy rate
+    return std::max<size_t>(64, need);
+}
+
+static uint8_t* snap_state_source(SplitCtx* o, int slot, bool stage_a, bool& host) {
+    host = false;
+    if (snap_host_is_ok(o, stage_a, slot)) {
+        uint8_t* p = snap_host_data(o, stage_a, slot);
+        if (p) { host = true; return p; }
+    }
+    if (o->snap_direct) {
+        if (stage_a) {
+            for (int r = 0; r < kHotA; ++r)
+                if (o->sh->a_hot_slot[o->slot][r] == slot && o->sh->a_stage[o->slot][r])
+                    return o->sh->a_stage[o->slot][r];
+        } else {
+            for (int r = 0; r < kHotB; ++r)
+                if (o->sh->b_hot_slot[o->slot][r] == slot && o->sh->b_stage[o->slot][r])
+                    return o->sh->b_stage[o->slot][r];
+        }
+    }
+    return nullptr;
+}
+
+// Copy the full K/V (and pooled indexer keys) of a snapshot owned by `o` into c's device slot.
+// Rows still present in the owner device are read from it; overwritten rows come from the shared
+// K/V backup object. This is the price of adopting another worker's snapshot without recomputation.
+static void kv_cross_transfer(SplitCtx* c, bool stage_a, SplitCtx* o, int oslot, KvShared* obj, size_t pos) {
+    Model* om = stage_a ? o->a : o->b;
+    Model* tm = stage_a ? c->a : c->b;
+    const int st = stage_a ? 0 : 1;
+    SnapKV& skv = obj->s[st];
+    const size_t rb = stage_a ? c->kv_token_a : c->kv_token_b;
+    if (!rb) return;
+    const size_t db = om->idx_block_bytes();
+    // Host copies first (rows the owner already overwrote).
+    for (const auto& ch : skv.chunks) {
+        if (!ch.buf || ch.off > ch.buf->size() || ch.len > ch.buf->size() - ch.off) continue;
+        const int n = (int)(ch.len / rb);
+        if (n <= 0) continue;
+        select_ctx_slot(c);
+        tm->activate();
+        kv_before_write(c, stage_a, ch.pos, n, -1, obj);
+        tm->kv_load_rows(ch.pos, n, ch.buf->data() + ch.off);
+    }
+    if (db) {
+        for (const auto& ch : skv.pk_chunks) {
+            if (!ch.buf || ch.off > ch.buf->size() || ch.len > ch.buf->size() - ch.off) continue;
+            const int nb = (int)(ch.len / db);
+            if (nb <= 0) continue;
+            select_ctx_slot(c);
+            tm->activate();
+            pk_before_write_blocks(c, stage_a, ch.b, ch.b + nb, -1, obj);
+            tm->idx_load_blocks(ch.b, ch.b + nb, ch.buf->data() + ch.off);
+        }
+    }
+    // Rows that are still live in the owner's device K/V.
+    const size_t rows_cap = std::max<size_t>(1, (size_t)4 * 1024 * 1024 / rb);
+    std::vector<uint8_t> buf(std::min(rows_cap, pos ? pos : 1) * rb);
+    size_t p = 0;
+    while (p < pos) {
+        if (!kv_bit(skv.valid, p)) { ++p; continue; }
+        size_t r = p + 1;
+        while (r < pos && kv_bit(skv.valid, r)) ++r;
+        for (size_t q = p; q < r;) {
+            const size_t n = std::min(std::min(r - q, rows_cap), (size_t)buf.size() / rb);
+            om->activate();
+            om->select_slot(o->slot);
+            om->kv_save_rows((int)q, (int)n, buf.data());
+            select_ctx_slot(c);
+            tm->activate();
+            kv_before_write(c, stage_a, (int)q, (int)n, -1, obj);
+            tm->kv_load_rows((int)q, (int)n, buf.data());
+            q += n;
+        }
+        p = r;
+    }
+    if (db) {
+        const size_t nb = pos / 4;
+        const size_t blocks_cap = std::max<size_t>(1, (size_t)4 * 1024 * 1024 / db);
+        std::vector<uint8_t> bbuf(std::min(blocks_cap, nb ? nb : 1) * db);
+        size_t b = 0;
+        while (b < nb) {
+            if (!kv_bit(skv.valid_pk, b)) { ++b; continue; }
+            size_t r = b + 1;
+            while (r < nb && kv_bit(skv.valid_pk, r)) ++r;
+            for (size_t q = b; q < r;) {
+                const size_t n = std::min(std::min(r - q, blocks_cap), (size_t)bbuf.size() / db);
+                om->activate();
+                om->select_slot(o->slot);
+                om->idx_save_blocks((int)q, (int)(q + n), bbuf.data());
+                select_ctx_slot(c);
+                tm->activate();
+                pk_before_write_blocks(c, stage_a, (int)q, (int)(q + n), -1, obj);
+                tm->idx_load_blocks((int)q, (int)(q + n), bbuf.data());
+                q += n;
+            }
+            b = r;
+        }
+    }
+    skv.device_ok |= (uint8_t)(1u << c->slot);
+    kv_maybe_compact(c, stage_a, obj);
+    select_ctx_slot(c);
 }
 
 extern "C" {
@@ -1326,15 +1653,17 @@ void* solo_split_open(const char* path, int ctx, int batch, int split) {
                 c->kv_token_a = c->a->kv_token_bytes();
                 c->kv_token_b = c->b->kv_token_bytes();
                 int mb = env_int("SOLO_SNAP_KV_MB", 512);
-                if (c->sh->slots > 1) mb = std::max(64, mb / (c->sh->slots * 2));
-                if (mb < 1) mb = 1;
-                c->kv_budget = (size_t)mb << 20;
-                c->kv_a.resize(c->snap_n);
-                c->kv_b.resize(c->snap_n);
-                c->kv_ok.reset(new std::atomic<uint8_t>[c->snap_n]);
-                for (int i = 0; i < c->snap_n; ++i) c->kv_ok[i].store(0, std::memory_order_relaxed);
-                fprintf(stderr, "solo_split: K/V snapshot backup budget %d MB/stage, %.0f + %.0f bytes/token\n",
-                        mb, c->kv_token_a / 1e3, c->kv_token_b / 1e3);
+                int per = c->sh->slots > 1 ? std::max(64, mb / (c->sh->slots * 2)) : mb;
+                if (per < 1) per = 1;
+                c->snap_kv_share = c->sh->slots > 1 && env_int("SOLO_SNAP_KV_SHARE", 1) != 0;
+                if (c->sh->kv_budget_stage[0] == 0) {
+                    const size_t total = (size_t)per * (size_t)c->sh->slots;  // per stage, all workers
+                    c->sh->kv_budget_stage[0] = c->sh->kv_budget_stage[1] = total << 20;
+                }
+                c->kv_ref.assign(c->snap_n, nullptr);
+                fprintf(stderr, "solo_split: K/V snapshot backup budget %d MB/stage global, %.0f + %.0f bytes/token%s\n",
+                        (int)(c->sh->kv_budget_stage[0] >> 20), c->kv_token_a / 1e3, c->kv_token_b / 1e3,
+                        c->snap_kv_share ? " (shared between workers)" : "");
             }
         }
         c->batch = c->b->opt.max_batch;
@@ -1417,13 +1746,8 @@ void* solo_split_open_sibling(void* h, int slot) {
                     c->kv_bits = (size_t)c->a->opt.max_ctx;
                     c->kv_token_a = c->a->kv_token_bytes();
                     c->kv_token_b = c->b->kv_token_bytes();
-                    int mb = env_int("SOLO_SNAP_KV_MB", 512);
-                    mb = std::max(64, mb / (c->sh->slots * 2));
-                    c->kv_budget = (size_t)mb << 20;
-                    c->kv_a.resize(c->snap_n);
-                    c->kv_b.resize(c->snap_n);
-                    c->kv_ok.reset(new std::atomic<uint8_t>[c->snap_n]);
-                    for (int i = 0; i < c->snap_n; ++i) c->kv_ok[i].store(0, std::memory_order_relaxed);
+                    c->snap_kv_share = c->sh->slots > 1 && env_int("SOLO_SNAP_KV_SHARE", 1) != 0;
+                    c->kv_ref.assign(c->snap_n, nullptr);
                 }
                 fprintf(stderr, "solo_split: sibling %d prompt snapshots (%d periodic + %d end), state in %s\n",
                         c->snap_n, c->snap_period_n, c->snap_n - c->snap_period_n,
@@ -1484,9 +1808,18 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         const bool token_seq_ok = (k == L);
         const bool hash_ok = c->snap_hash && (!cur_has_img || c->salt_valid);
         bool cur_hash_ok = false;
+        SplitCtx* best_owner = nullptr;
         int best_slot = -1;
         size_t best_pos = 0;
         uint64_t best_ts = 0;
+        SplitCtx* own_owner = nullptr;
+        int own_slot = -1;
+        size_t own_pos = 0;
+        uint64_t own_ts = 0;
+        SplitCtx* cross_owner = nullptr;
+        int cross_slot = -1;
+        size_t cross_pos = 0;
+        uint64_t cross_ts = 0;
         if (c->snap_debug) {
             fprintf(stderr, "solo_snap: req n=%zu L=%zu k=%zu token_seq_ok=%d has_img=%d spans=%zu salt=%d "
                             "seq=%016llx%016llx snap_n=%d hash_ok=%d snap_max=%zu\n",
@@ -1495,23 +1828,30 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             for (const auto& s : c->img_spans)
                 fprintf(stderr, "solo_snap: img span pos=%zu n=%zu\n", s.pos, s.n);
             for (int i = 0; i < c->snap_n; ++i) {
-                const int kvok = c->snap_kv ? c->kv_ok[i].load(std::memory_order_relaxed) : 1;
-                const size_t ba = c->snap_kv ? c->kv_a[i].bytes : 0;
-                const size_t bb = c->snap_kv ? c->kv_b[i].bytes : 0;
+                const int kvok = c->snap_kv ? (slot_kv_ok(c, i) ? 1 : 0) : 1;
+                KvShared* ob = c->snap_kv ? slot_kv(c, i) : nullptr;
+                const size_t ba = ob ? ob->s[0].bytes : 0;
+                const size_t bb = ob ? ob->s[1].bytes : 0;
                 fprintf(stderr, "solo_snap: slot=%d pos=%lld img=%d per=%d kvok=%d bytes=%zu+%zu hash=%016llx%016llx\n",
                         i, (long long)c->snap_pos[i], (int)c->snap_img[i], (int)(i < c->snap_period_n ? 1 : 0), kvok, ba, bb,
                         (unsigned long long)c->snap_h[i].a, (unsigned long long)c->snap_h[i].b);
             }
         }
         if (hash_ok) {
+            struct Cand { SplitCtx* owner; int slot; };
+            std::vector<Cand> cands;
             std::vector<size_t> cpos;
-            std::vector<int> cslot;
             if (token_seq_ok) cpos.push_back(L);
-            for (int i = 0; i < c->snap_n; ++i) {
-                if (c->snap_pos[i] == (size_t)-1 || c->snap_pos[i] > n_prompt) continue;
-                if (c->snap_kv && c->kv_ok[i].load(std::memory_order_relaxed) == 0) continue;
-                cslot.push_back(i);
-                cpos.push_back(c->snap_pos[i]);
+            for (int hh = 0; hh < c->sh->slots; ++hh) {
+                SplitCtx* o = c->sh->handles[hh];
+                if (!o) continue;
+                for (int i = 0; i < o->snap_n; ++i) {
+                    if (o->snap_pos[i] == (size_t)-1 || o->snap_pos[i] > n_prompt) continue;
+                    if (!slot_kv_ok(o, i)) continue;
+                    if (o != c && !snap_cross_allowed(c, o, i)) continue;
+                    cands.push_back({o, i});
+                    cpos.push_back(o->snap_pos[i]);
+                }
             }
             if (!cpos.empty()) {
                 std::sort(cpos.begin(), cpos.end());
@@ -1536,25 +1876,46 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                         fprintf(stderr, "solo_snap: seq hash at L=%zu is %016llx%016llx cur_hash_ok=%d\n", L,
                                 (unsigned long long)hl.a, (unsigned long long)hl.b, (int)cur_hash_ok);
                 }
-                for (int i : cslot) {
-                    const Hash128& hs = h_at(c->snap_pos[i]);
-                    const bool match = hs.a == c->snap_h[i].a && hs.b == c->snap_h[i].b;
+                for (const auto& cd : cands) {
+                    SplitCtx* o = cd.owner;
+                    const int i = cd.slot;
+                    const Hash128& hs = h_at(o->snap_pos[i]);
+                    const bool match = hs.a == o->snap_h[i].a && hs.b == o->snap_h[i].b;
                     if (c->snap_debug)
-                        fprintf(stderr, "solo_snap: slot=%d pos=%zu hash_match=%d (have %016llx%016llx)\n", i,
-                                c->snap_pos[i], (int)match, (unsigned long long)hs.a, (unsigned long long)hs.b);
+                        fprintf(stderr, "solo_snap: worker=%d slot=%d pos=%zu hash_match=%d (have %016llx%016llx)\n",
+                                o->slot, i, o->snap_pos[i], (int)match, (unsigned long long)hs.a, (unsigned long long)hs.b);
                     if (!match) continue;
-                    if (best_slot < 0 || c->snap_pos[i] > best_pos ||
-                        (c->snap_pos[i] == best_pos && c->snap_ts[i] > best_ts)) {
-                        best_slot = i;
-                        best_pos = c->snap_pos[i];
-                        best_ts = c->snap_ts[i];
+                    const size_t pos = o->snap_pos[i];
+                    if (o == c) {
+                        if (!own_owner || pos > own_pos || (pos == own_pos && o->snap_ts[i] > own_ts)) {
+                            own_owner = o; own_slot = i; own_pos = pos; own_ts = o->snap_ts[i];
+                        }
+                    } else {
+                        if (!cross_owner || pos > cross_pos || (pos == cross_pos && o->snap_ts[i] > cross_ts)) {
+                            cross_owner = o; cross_slot = i; cross_pos = pos; cross_ts = o->snap_ts[i];
+                        }
                     }
                 }
             }
+            // A cross copy costs real K/V bandwidth: only take it when it saves enough prefill over
+            // the best local snapshot (or when there is no local snapshot at all).
+            bool use_cross = false;
+            if (cross_owner) {
+                if (!own_owner) use_cross = true;
+                else if (cross_pos > own_pos &&
+                         cross_pos - own_pos >= snap_cross_required_tokens(c, cross_pos))
+                    use_cross = true;
+            }
+            if (use_cross) {
+                best_owner = cross_owner; best_slot = cross_slot; best_pos = cross_pos; best_ts = cross_ts;
+            } else if (own_owner) {
+                best_owner = own_owner; best_slot = own_slot; best_pos = own_pos; best_ts = own_ts;
+            }
         }
         if (c->snap_debug)
-            fprintf(stderr, "solo_snap: best_slot=%d best_pos=%zu best_ts=%llu\n", best_slot, best_pos,
-                    (unsigned long long)best_ts);
+            fprintf(stderr, "solo_snap: best_slot=%d best_pos=%zu best_ts=%llu owner=%s own_pos=%zu cross_pos=%zu\n",
+                    best_slot, best_pos, (unsigned long long)best_ts,
+                    best_owner ? (best_owner == c ? "self" : "other") : "none", own_pos, cross_pos);
         auto reset_seq = [&]() {
             c->a->activate();
             c->a->reset();
@@ -1568,10 +1929,40 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             c->p2_acc = 0.5;  // a new conversation starts at depth 1 and ramps up from its own acceptance
         };
         bool snap_loaded = false;
-        auto load_snap = [&](int slot) {
+        auto load_snap = [&](SplitCtx* owner, int slot) {
             snap_loaded = true;
             ++c->snap_snapshot_hits;
-            if (slot < c->snap_period_n) ++c->snap_periodic_hits;
+            if (slot < owner->snap_period_n) ++c->snap_periodic_hits;
+            if (owner != c) {
+                KvShared* obj = slot_kv(owner, slot);
+                const size_t pos = owner->snap_pos[slot];
+                if (!obj || !obj->ok.load(std::memory_order_relaxed))
+                    throw std::runtime_error("cross snapshot has no K/V backup");
+                kv_cross_transfer(c, true, owner, slot, obj, pos);
+                kv_cross_transfer(c, false, owner, slot, obj, pos);
+                bool host_a = false, host_b = false;
+                uint8_t* sa = snap_state_source(owner, slot, true, host_a);
+                uint8_t* sb = snap_state_source(owner, slot, false, host_b);
+                if (!sa || !sb) throw std::runtime_error("cross snapshot state is unavailable");
+                c->a->activate();
+                if (host_a) c->a->load_state_async(sa); else c->a->load_state_dev(sa);
+                c->b->activate();
+                if (host_b) c->b->load_state_async(sb); else c->b->load_state_dev(sb);
+                c->a->activate();
+                c->a->sync_state_stream();
+                c->b->activate();
+                c->b->sync_state_stream();
+                c->sh->snap_stats.cross_hits.fetch_add(1, std::memory_order_relaxed);
+                const size_t cost = pos * (c->kv_token_a + c->kv_token_b) +
+                                    (pos / 4) * (c->a->idx_block_bytes() + c->b->idx_block_bytes());
+                c->sh->snap_stats.cross_bytes.fetch_add(cost, std::memory_order_relaxed);
+                c->seq.assign(toks, toks + pos);
+                c->a->set_history(c->seq.data(), (int)c->seq.size());
+                c->idx3.clear();
+                c->indexed = 0;
+                c->seq_h = owner->snap_h[slot];
+                return;
+            }
             const bool hot_a = c->snap_host && !c->snap_direct && c->snap_stage_valid_a && c->snap_stage_slot_a == slot;
             const bool hot_b = c->snap_host && !c->snap_direct && c->snap_stage_valid_b && c->snap_stage_slot_b == slot;
             int hot_a_r = -1;
@@ -1633,11 +2024,11 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 int bs = -1;
                 for (int i = 0; i < c->snap_n; ++i)
                     if (c->snap_pos[i] != (size_t)-1 && c->snap_pos[i] <= k && c->snap_pos[i] > best &&
-                        !(c->snap_kv && c->kv_ok[i].load(std::memory_order_relaxed) == 0)) {
+                        slot_kv_ok(c, i)) {
                         best = c->snap_pos[i];
                         bs = i;
                     }
-                if (bs >= 0) { load_snap(bs); k = best; }
+                if (bs >= 0) { load_snap(c, bs); k = best; }
                 else { reset_seq(); k = 0; }
             }
         } else if (!hash_ok) {
@@ -1645,9 +2036,9 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             reset_seq();
             k = 0;
         } else if (token_seq_ok && cur_hash_ok) {
-            if (best_slot >= 0 && best_pos > L) { load_snap(best_slot); k = best_pos; }
-        } else if (best_slot >= 0) {
-            load_snap(best_slot);
+            if (best_owner && best_pos > L) { load_snap(best_owner, best_slot); k = best_pos; }
+        } else if (best_owner) {
+            load_snap(best_owner, best_slot);
             k = best_pos;
         } else {
             reset_seq();
@@ -1660,7 +2051,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
         c->snap_reused_tokens += (long long)k;
         if (c->snap_debug)
             fprintf(stderr, "solo_snap: chosen k=%zu n=%zu computed=%zu branch=%s%s\n", k, n_prompt,
-                    n_prompt - k, token_seq_ok && cur_hash_ok ? "seq-extend" : (best_slot >= 0 ? "snapshot" : "reset"),
+                    n_prompt - k, token_seq_ok && cur_hash_ok ? "seq-extend" : (best_owner ? "snapshot" : "reset"),
                     (!c->snap_hash || !hash_ok) ? " (hash-off)" : "");
         c->pos = (int)k;
         const int batch = c->batch;
@@ -1721,9 +2112,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                     c->snap_pos[slot] = (size_t)-1;
                     snap_assign_buf(c, true, slot, nullptr);
                     snap_assign_buf(c, false, slot, nullptr);
-                    c->kv_ok[slot].store(0, std::memory_order_relaxed);
-                    c->kv_a[slot].drop();
-                    c->kv_b[slot].drop();
+                    if (slot >= 0 && slot < (int)c->kv_ref.size()) c->kv_ref[slot].reset();
                     periods.push_back({(int)pos, slot, hh});
                 }
             }
@@ -1805,11 +2194,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
                 c->snap_h[slot] = Hash128{0, 0};
                 c->snap_periodic[slot] = 0;
                 c->snap_ts[slot] = 0;
-                if (c->snap_kv && c->kv_ok) {
-                    c->kv_a[slot].drop();
-                    c->kv_b[slot].drop();
-                    c->kv_ok[slot].store(0, std::memory_order_relaxed);
-                }
+                if (slot >= 0 && slot < (int)c->kv_ref.size()) c->kv_ref[slot].reset();
                 continue;
             }
             c->snap_pos[slot] = (size_t)pr.pos;
@@ -1824,7 +2209,7 @@ int solo_split_prefill(void* h, const int* toks, int n, float temp, int top_k, f
             for (int i = 0; i < c->snap_n; ++i)
                 if (c->snap_pos[i] == (size_t)done_n && c->snap_h[i].a == c->seq_h.a && c->snap_h[i].b == c->seq_h.b &&
                     c->snap_img[i] == (cur_has_img ? 1 : 0) &&
-                    (!c->snap_kv || c->kv_ok[i].load(std::memory_order_relaxed)))
+                    slot_kv_ok(c, i))
                     dup = i;
             if (dup >= 0) {
                 c->snap_ts[dup] = ++c->snap_clock;  // touch: the state is already in the hot stages / host
@@ -2311,6 +2696,13 @@ void solo_split_snap_dedup_stats(void* h, long* s) {
     s[10] = (long)st.bytes_alloc_total.load();
     s[11] = (long)st.bytes_free_total.load();
     s[12] = (long)st.live.load();
+    s[13] = (long)st.kv_share_hits.load();
+    s[14] = (long)st.kv_share_misses.load();
+    s[15] = (long)st.kv_evicts.load();
+    s[16] = (long)c->sh->kv_used[0].load(std::memory_order_relaxed);
+    s[17] = (long)c->sh->kv_used[1].load(std::memory_order_relaxed);
+    s[18] = (long)st.cross_hits.load();
+    s[19] = (long)st.cross_bytes.load();
 }
 
 void solo_split_reset(void* h) {
@@ -2344,11 +2736,9 @@ void solo_split_reset(void* h) {
         snap_pool_prune(c);
     }
     if (c->snap_kv) {
-        for (int i = 0; i < c->snap_n; ++i) {
-            c->kv_a[i].drop();
-            c->kv_b[i].drop();
-            c->kv_ok[i].store(0, std::memory_order_relaxed);
-        }
+        for (int i = 0; i < c->snap_n; ++i)
+            if (i < (int)c->kv_ref.size()) c->kv_ref[i].reset();
+        kv_pool_prune(c);
     }
     c->snap_clock = 0;
     c->snap_next_period = 0;

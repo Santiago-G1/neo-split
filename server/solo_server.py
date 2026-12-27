@@ -449,11 +449,13 @@ class SplitEngine:
                         "evictions", "periodic_evictions", "end_evictions", "reused_tokens"),
                        (int(x) for x in s)))
         if self.can_snap_dedup:
-            d = (ctypes.c_long * 13)()
+            d = (ctypes.c_long * 20)()
             self.L.solo_split_snap_dedup_stats(self.h, d)
             out["dedup"] = dict(zip(("saves", "save_hits", "save_misses", "hash_dups", "materialize",
                                      "materialize_merges", "allocs", "alloc_fails", "frees", "bytes_live",
-                                     "bytes_alloc_total", "bytes_free_total", "live_buffers"),
+                                     "bytes_alloc_total", "bytes_free_total", "live_buffers",
+                                     "kv_share_hits", "kv_share_misses", "kv_evicts",
+                                     "kv_bytes_live_a", "kv_bytes_live_b", "cross_hits", "cross_bytes"),
                                     (int(x) for x in d)))
         return out
 
