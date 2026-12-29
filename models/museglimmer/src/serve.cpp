@@ -14,6 +14,7 @@
 #include <deque>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -186,8 +187,8 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         std::unique_ptr<uint8_t[]> buf;  // compact rows for this interval
     };
     struct StateBlockPool {
-        std::deque<HostStateBuf> swa1024, draft1024;
-        int swa_cap = 0, draft_cap = 0;
+        std::map<int, std::deque<HostStateBuf>> swa, draft;
+        int cap = 0;
     };
     struct StateBlock {
         int start = 0;
@@ -196,16 +197,18 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         HostStateBuf buf;
         std::shared_ptr<StateBlockPool> pool;
         ~StateBlock() {
-            if (!pool || rows != 1024) return;
+            if (!pool || rows <= 0) return;
             try {
-                if (is_swa) {
-                    if ((int) pool->swa1024.size() < pool->swa_cap) {
-                        pool->swa1024.push_back(std::move(buf));
+                auto & m = is_swa ? pool->swa : pool->draft;
+                auto it = m.find(rows);
+                if (it == m.end()) {
+                    if (pool->cap > 0) {
+                        std::deque<HostStateBuf> q;
+                        q.push_back(std::move(buf));
+                        m.emplace(rows, std::move(q));
                     }
-                } else {
-                    if ((int) pool->draft1024.size() < pool->draft_cap) {
-                        pool->draft1024.push_back(std::move(buf));
-                    }
+                } else if ((int) it->second.size() < pool->cap) {
+                    it->second.push_back(std::move(buf));
                 }
             } catch (...) {
             }
@@ -218,6 +221,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         std::vector<std::shared_ptr<StateBlock>> draft_blocks;
         std::vector<std::shared_ptr<KvBlock>> kv_blocks;  // sorted, covers [kv_start, len)
         int kv_start = 0;  // rows below this still live in the GPU prefix
+        int lcp = 0;
         uint64_t last_used = 0;
     };
     std::vector<Checkpoint> checkpoints;
@@ -225,19 +229,18 @@ int serve_loop(const std::string & model, const std::string & draft_path,
     auto state_pool = std::make_shared<StateBlockPool>();
     if (prefix_cache_enabled) {
         const int pre = std::min(max_checkpoints, 32);
-        state_pool->swa_cap = pre;
-        state_pool->draft_cap = pre;
+        state_pool->cap = pre;
         try {
             for (int i = 0; i < pre; ++i) {
                 HostStateBuf a, b;
                 a.resize(eng.swa_rows_bytes(std::min(kStateChunk, swa_capacity)));
                 b.resize(draft.kv_rows_bytes(std::min(kStateChunk, draft_capacity)));
-                state_pool->swa1024.push_back(std::move(a));
-                state_pool->draft1024.push_back(std::move(b));
+                state_pool->swa[std::min(kStateChunk, swa_capacity)].push_back(std::move(a));
+                state_pool->draft[std::min(kStateChunk, draft_capacity)].push_back(std::move(b));
             }
         } catch (...) {
-            state_pool->swa1024.clear();
-            state_pool->draft1024.clear();
+            state_pool->swa.clear();
+            state_pool->draft.clear();
         }
     }
     auto recycle_checkpoint = [&](Checkpoint & cp) {
@@ -251,9 +254,10 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         b->rows = rows;
         b->is_swa = true;
         b->pool = state_pool;
-        if (rows == std::min(kStateChunk, swa_capacity) && !state_pool->swa1024.empty()) {
-            b->buf = std::move(state_pool->swa1024.back());
-            state_pool->swa1024.pop_back();
+        auto it = state_pool->swa.find(rows);
+        if (it != state_pool->swa.end() && !it->second.empty()) {
+            b->buf = std::move(it->second.back());
+            it->second.pop_back();
         } else {
             b->buf.resize(eng.swa_rows_bytes(rows));
         }
@@ -266,9 +270,10 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         b->rows = rows;
         b->is_swa = false;
         b->pool = state_pool;
-        if (rows == std::min(kStateChunk, draft_capacity) && !state_pool->draft1024.empty()) {
-            b->buf = std::move(state_pool->draft1024.back());
-            state_pool->draft1024.pop_back();
+        auto it = state_pool->draft.find(rows);
+        if (it != state_pool->draft.end() && !it->second.empty()) {
+            b->buf = std::move(it->second.back());
+            it->second.pop_back();
         } else {
             b->buf.resize(draft.kv_rows_bytes(rows));
         }
@@ -474,24 +479,20 @@ int serve_loop(const std::string & model, const std::string & draft_path,
             int prev_len = 0;
             bool identical = false, reuse = false;
             if (prefix_cache_enabled) {
-                auto is_prefix = [&](const std::vector<int> & cp) {
-                    return cp.size() <= ids.size() &&
-                           std::equal(cp.begin(), cp.end(), ids.begin());
-                };
+                for (auto & cp : checkpoints) {
+                    const size_t m = std::min(cp.prompt.size(), ids.size());
+                    size_t i = 0;
+                    while (i < m && cp.prompt[i] == ids[i]) ++i;
+                    cp.lcp = (int) i;
+                }
                 auto choose_best = [&]() {
                     int b = -1;
                     for (int i = 0; i < (int) checkpoints.size(); ++i) {
-                        if (is_prefix(checkpoints[i].prompt) &&
+                        if (checkpoints[i].lcp == (int) checkpoints[i].prompt.size() &&
                             (b < 0 || checkpoints[i].prompt.size() >
                                       checkpoints[b].prompt.size())) b = i;
                     }
                     return b;
-                };
-                auto lcp_len = [&](const std::vector<int> & cp) {
-                    const size_t m = std::min(cp.size(), ids.size());
-                    size_t i = 0;
-                    while (i < m && cp[i] == ids[i]) ++i;
-                    return (int) i;
                 };
                 auto projected_kv_bytes = [&]() {
                     size_t total = unique_kv_bytes();
@@ -504,7 +505,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                     for (int i = 0; i < (int) checkpoints.size(); ++i) {
                         const auto & cp = checkpoints[i];
                         const int len = (int) cp.prompt.size();
-                        const int c = lcp_len(cp.prompt);
+                        const int c = cp.lcp;
                         const int old_start = cp.kv_start;
                         if (c >= old_start) continue;
                         std::vector<std::pair<int, int>> cands;
@@ -551,7 +552,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                     for (int i = 0; i < (int) checkpoints.size(); ++i) {
                         if (i == best) continue;
                         const auto & cp = checkpoints[i];
-                        const int first_host = std::min(lcp_len(cp.prompt), cp.kv_start);
+                        const int first_host = std::min(cp.lcp, cp.kv_start);
                         if (first_host < (int) cp.prompt.size() && cp.last_used <= oldest) {
                             oldest = cp.last_used;
                             victim = i;
@@ -565,7 +566,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 for (int ci = 0; ci < (int) checkpoints.size(); ++ci) {
                     auto & cp = checkpoints[ci];
                     const int len = (int) cp.prompt.size();
-                    const int c = lcp_len(cp.prompt);
+                    const int c = cp.lcp;
                     const int old_start = cp.kv_start;
                     if (c >= old_start) continue;
                     std::vector<std::shared_ptr<KvBlock>> cands;
