@@ -110,6 +110,15 @@ struct DFlashDraft::Impl {
     uint8_t * kcache[8] = {}, * vcache[8] = {};
     int capacity = 0;
     size_t kv_bytes = 0;
+    struct AsyncState {
+        bool init = false;
+        int rows_cap = 0;
+        int cursor = 0;
+        cudaStream_t copy_stream = nullptr;
+        cudaEvent_t ev[3] = {};
+        uint8_t * stage[3] = {};
+    };
+    AsyncState async_state;
 
     // Work buffers (GPU0)
     float * feat = nullptr;
@@ -251,7 +260,49 @@ struct DFlashDraft::Impl {
         cublasSetStream(handle, 0);
     }
 
+    void free_async_state() {
+        if (!async_state.init) return;
+        cudaSetDevice(0);
+        if (async_state.copy_stream) {
+            cudaStreamSynchronize(async_state.copy_stream);
+            cudaStreamDestroy(async_state.copy_stream);
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (async_state.ev[k]) cudaEventDestroy(async_state.ev[k]);
+            if (async_state.stage[k]) cudaFree(async_state.stage[k]);
+            async_state.ev[k] = nullptr;
+            async_state.stage[k] = nullptr;
+        }
+        async_state.init = false;
+        async_state.rows_cap = 0;
+        async_state.cursor = 0;
+        async_state.copy_stream = nullptr;
+    }
+
+    void init_async_state(int max_rows) {
+        if (async_state.init && max_rows <= async_state.rows_cap) return;
+        if (async_state.init) {
+            wait_kv_saves();
+            free_async_state();
+        }
+        async_state.rows_cap = max_rows;
+        cudaSetDevice(0);
+        ck(cudaStreamCreateWithFlags(&async_state.copy_stream, cudaStreamNonBlocking),
+           "draft async stream");
+        for (int k = 0; k < 3; ++k) {
+            ck(cudaEventCreateWithFlags(&async_state.ev[k], cudaEventDisableTiming),
+               "draft async event");
+        }
+        const size_t stride = (size_t) n_kv * 4 * 34;
+        const size_t bytes = (size_t) n_layer * 2 * (size_t) max_rows * stride;
+        for (int k = 0; k < 3; ++k) {
+            ck(cudaMalloc(&async_state.stage[k], bytes), "draft async stage");
+        }
+        async_state.init = true;
+    }
+
     ~Impl() {
+        free_async_state();
         for (int i = 0; i < n_layer; ++i) {
             if (kcache[i]) cudaFree(kcache[i]);
             if (vcache[i]) cudaFree(vcache[i]);
@@ -389,6 +440,44 @@ struct DFlashDraft::Impl {
             p += 2ull * seg;
         }
         ck(cudaDeviceSynchronize(), "draft save rows sync");
+    }
+
+    void wait_kv_saves() {
+        if (!async_state.init || !async_state.copy_stream) return;
+        cudaSetDevice(0);
+        ck(cudaStreamSynchronize(async_state.copy_stream), "draft wait async stream");
+        async_state.cursor = 0;
+    }
+
+    void begin_save_rows_async(uint8_t * host, int slot_start, int rows) {
+        if (!host || rows <= 0 || slot_start < 0 || slot_start + rows > capacity) {
+            throw std::runtime_error("draft: bad save_rows_async range");
+        }
+        if (!async_state.init || rows > async_state.rows_cap) init_async_state(rows);
+        if (async_state.cursor >= 3) wait_kv_saves();
+        const int slot = async_state.cursor++;
+        cudaSetDevice(0);
+        const size_t stride = (size_t) n_kv * 4 * 34;
+        const size_t seg = (size_t) rows * stride;
+        const size_t off = (size_t) slot_start * stride;
+        for (int i = 0; i < n_layer; ++i) {
+            uint8_t * sp = async_state.stage[slot] + (size_t) i * 2 * seg;
+            ck(cudaMemcpyAsync(sp, kcache[i] + off, seg, cudaMemcpyDeviceToDevice, 0),
+               "draft stage k async");
+            ck(cudaMemcpyAsync(sp + seg, vcache[i] + off, seg, cudaMemcpyDeviceToDevice, 0),
+               "draft stage v async");
+        }
+        ck(cudaEventRecord(async_state.ev[slot], 0), "draft async event");
+        ck(cudaStreamWaitEvent(async_state.copy_stream, async_state.ev[slot], 0),
+           "draft async wait");
+        for (int i = 0; i < n_layer; ++i) {
+            const uint8_t * sp = async_state.stage[slot] + (size_t) i * 2 * seg;
+            uint8_t * hp = host + (size_t) i * 2 * seg;
+            ck(cudaMemcpyAsync(hp, sp, seg, cudaMemcpyDeviceToHost,
+                               async_state.copy_stream), "draft save k async");
+            ck(cudaMemcpyAsync(hp + seg, sp + seg, seg, cudaMemcpyDeviceToHost,
+                               async_state.copy_stream), "draft save v async");
+        }
     }
 
     void restore_rows(const uint8_t * host, int slot_start, int rows) {
@@ -604,6 +693,12 @@ void DFlashDraft::save_kv_rows(uint8_t * host, int slot_start, int rows) const {
 void DFlashDraft::restore_kv_rows(const uint8_t * host, int slot_start, int rows) {
     impl_->restore_rows(host, slot_start, rows);
 }
+
+void DFlashDraft::begin_save_kv_rows_async(uint8_t * host, int slot_start, int rows) {
+    impl_->begin_save_rows_async(host, slot_start, rows);
+}
+
+void DFlashDraft::wait_kv_saves() { impl_->wait_kv_saves(); }
 
 void DFlashDraft::restore_kv_blocks(const uint8_t * const * hosts, const int * starts,
                                     const int * rows, int nblocks) {

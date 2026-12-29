@@ -118,6 +118,15 @@ struct MuseEngine::Impl {
     float * topk_vals_dev[2] = {nullptr, nullptr};
     const uint8_t * d_out0 = nullptr;
     int head_m0 = 0, head_m1 = 0;
+    struct AsyncState {
+        bool init = false;
+        int rows_cap = 0;
+        int cursor = 0;
+        cudaStream_t copy_stream[2] = {nullptr, nullptr};
+        cudaEvent_t ev[3][2] = {};
+        uint8_t * stage[3][2] = {};
+    };
+    AsyncState async_state;
 
     Impl(const std::string & path, const MuseEngineOptions & o) : gguf(path), opt(o) {
         if (opt.max_ctx <= 0 || opt.max_chunk <= 0) throw std::runtime_error("engine: bad max_ctx/max_chunk");
@@ -519,7 +528,63 @@ struct MuseEngine::Impl {
         }
     }
 
+    void free_async_state() {
+        if (!async_state.init) return;
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            if (async_state.copy_stream[s]) cudaStreamSynchronize(async_state.copy_stream[s]);
+            for (int k = 0; k < 3; ++k) {
+                if (async_state.ev[k][s]) cudaEventDestroy(async_state.ev[k][s]);
+                async_state.ev[k][s] = nullptr;
+                if (async_state.stage[k][s]) cudaFree(async_state.stage[k][s]);
+                async_state.stage[k][s] = nullptr;
+            }
+            if (async_state.copy_stream[s]) cudaStreamDestroy(async_state.copy_stream[s]);
+            async_state.copy_stream[s] = nullptr;
+        }
+        async_state.init = false;
+        async_state.rows_cap = 0;
+        async_state.cursor = 0;
+    }
+
+    void init_async_state(int max_rows) {
+        if (async_state.init && max_rows <= async_state.rows_cap) return;
+        if (async_state.init) {
+            wait_state_saves();
+            free_async_state();
+        }
+        async_state.rows_cap = max_rows;
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaStreamCreateWithFlags(&async_state.copy_stream[s], cudaStreamNonBlocking),
+               "engine async stream");
+        }
+        for (int s = 0; s < 2; ++s) {
+            for (int k = 0; k < 3; ++k) {
+                cudaSetDevice(s);
+                ck(cudaEventCreateWithFlags(&async_state.ev[k][s], cudaEventDisableTiming),
+                   "engine async event");
+            }
+        }
+        size_t dev_bytes[2] = {0, 0};
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            dev_bytes[L.device] += 2ull * (size_t) max_rows * stride;
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            for (int k = 0; k < 3; ++k) {
+                if (dev_bytes[s] > 0) {
+                    ck(cudaMalloc(&async_state.stage[k][s], dev_bytes[s]), "engine async stage");
+                }
+            }
+        }
+        async_state.init = true;
+    }
+
     ~Impl() {
+        free_async_state();
         for (int s = 0; s < 2; ++s) if (h_stage[s]) cudaFreeHost(h_stage[s]);
         for (const auto & a : allocs) {
             cudaSetDevice(a.dev);
@@ -1640,6 +1705,86 @@ struct MuseEngine::Impl {
         cudaSetDevice(prev_dev);
     }
 
+    void wait_state_saves() {
+        if (!async_state.init) return;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "wait swa async get device");
+        for (int s = 0; s < 2; ++s) {
+            if (!async_state.copy_stream[s]) continue;
+            cudaSetDevice(s);
+            ck(cudaStreamSynchronize(async_state.copy_stream[s]), "wait swa async stream");
+        }
+        async_state.cursor = 0;
+        cudaSetDevice(prev_dev);
+    }
+
+    void begin_save_swa_rows_async(void * host, int slot_start, int rows) {
+        if (!host || rows <= 0 || slot_start < 0) {
+            throw std::runtime_error("begin_save_swa_rows_async: bad range");
+        }
+        if (!async_state.init || rows > async_state.rows_cap) init_async_state(rows);
+        if (async_state.cursor >= 3) wait_state_saves();
+        const int slot = async_state.cursor++;
+        struct Seg {
+            const LayerDev * L;
+            size_t host_k, host_v, stage_k, stage_v, gpu_off, bytes;
+        };
+        std::vector<Seg> segs;
+        size_t host_off = 0;
+        size_t stage_off[2] = {0, 0};
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            if (slot_start + rows > L.kv.capacity) {
+                throw std::runtime_error("begin_save_swa_rows_async: slot range overflow");
+            }
+            const size_t seg = (size_t) rows * stride;
+            const int dev = L.device;
+            Seg s;
+            s.L = &L;
+            s.host_k = host_off;
+            s.host_v = host_off + seg;
+            host_off += 2ull * seg;
+            s.stage_k = stage_off[dev];
+            s.stage_v = stage_off[dev] + seg;
+            stage_off[dev] += 2ull * seg;
+            s.gpu_off = (size_t) slot_start * stride;
+            s.bytes = seg;
+            segs.push_back(s);
+        }
+        uint8_t * h = (uint8_t *) host;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "begin save swa async get device");
+        for (int dev = 0; dev < 2; ++dev) {
+            if (stage_off[dev] == 0) continue;
+            cudaSetDevice(dev);
+            for (const auto & s : segs) {
+                if (s.L->device != dev) continue;
+                ck(cudaMemcpyAsync(async_state.stage[slot][dev] + s.stage_k,
+                                   s.L->kv.k + s.gpu_off, s.bytes,
+                                   cudaMemcpyDeviceToDevice, 0), "stage swa async K");
+                ck(cudaMemcpyAsync(async_state.stage[slot][dev] + s.stage_v,
+                                   s.L->kv.v + s.gpu_off, s.bytes,
+                                   cudaMemcpyDeviceToDevice, 0), "stage swa async V");
+            }
+            ck(cudaEventRecord(async_state.ev[slot][dev], 0), "stage swa async event");
+            ck(cudaStreamWaitEvent(async_state.copy_stream[dev], async_state.ev[slot][dev], 0),
+               "stage swa async wait");
+            for (const auto & s : segs) {
+                if (s.L->device != dev) continue;
+                ck(cudaMemcpyAsync(h + s.host_k,
+                                   async_state.stage[slot][dev] + s.stage_k, s.bytes,
+                                   cudaMemcpyDeviceToHost, async_state.copy_stream[dev]),
+                   "save swa async K");
+                ck(cudaMemcpyAsync(h + s.host_v,
+                                   async_state.stage[slot][dev] + s.stage_v, s.bytes,
+                                   cudaMemcpyDeviceToHost, async_state.copy_stream[dev]),
+                   "save swa async V");
+            }
+        }
+        cudaSetDevice(prev_dev);
+    }
+
     void restore_swa_rows(const void * host, int slot_start, int rows) {
         if (!host || rows <= 0 || slot_start < 0) {
             throw std::runtime_error("restore_swa_rows: bad range");
@@ -1740,6 +1885,10 @@ void MuseEngine::restore_swa_state(const void * host) { impl_->restore_swa_state
 void MuseEngine::save_swa_rows(void * host, int slot_start, int rows) const {
     impl_->save_swa_rows(host, slot_start, rows);
 }
+void MuseEngine::begin_save_swa_rows_async(void * host, int slot_start, int rows) {
+    impl_->begin_save_swa_rows_async(host, slot_start, rows);
+}
+void MuseEngine::wait_state_saves() { impl_->wait_state_saves(); }
 void MuseEngine::restore_swa_rows(const void * host, int slot_start, int rows) {
     impl_->restore_swa_rows(host, slot_start, rows);
 }

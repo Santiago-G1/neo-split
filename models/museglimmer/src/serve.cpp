@@ -261,7 +261,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         } else {
             b->buf.resize(eng.swa_rows_bytes(rows));
         }
-        eng.save_swa_rows(b->buf.data(), start, rows);
+        eng.begin_save_swa_rows_async(b->buf.data(), start, rows);
         return b;
     };
     auto make_draft_block = [&](int start, int rows) {
@@ -277,7 +277,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         } else {
             b->buf.resize(draft.kv_rows_bytes(rows));
         }
-        draft.save_kv_rows(b->buf.data(), start, rows);
+        draft.begin_save_kv_rows_async(b->buf.data(), start, rows);
         return b;
     };
     auto build_state_blocks = [&](Checkpoint & cp, int parent, int prev_len, int n_prompt) {
@@ -389,6 +389,8 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                     std::cout << "SNAP OK hit=0\n" << std::flush;
                     continue;
                 }
+                eng.wait_state_saves();
+                draft.wait_kv_saves();
                 int hit = -1;
                 for (int i = 0; i < (int) checkpoints.size(); ++i) {
                     if (checkpoints[i].prompt == sids) { hit = i; break; }
@@ -479,6 +481,8 @@ int serve_loop(const std::string & model, const std::string & draft_path,
             int prev_len = 0;
             bool identical = false, reuse = false;
             if (prefix_cache_enabled) {
+                eng.wait_state_saves();
+                draft.wait_kv_saves();
                 for (auto & cp : checkpoints) {
                     const size_t m = std::min(cp.prompt.size(), ids.size());
                     size_t i = 0;
