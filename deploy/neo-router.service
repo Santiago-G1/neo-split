@@ -1,0 +1,16 @@
+# Project Neo multi-model router. Additive: Qwen4 and Project-Muse keep their
+# own engines and services. Disabled by default; auto_swap is off unless the
+# operator passes --auto-swap below.
+[Unit]
+Description=Project Neo multi-model router (Qwen4 + Project-Muse)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/neo/Project-Neo
+ExecStart=/root/neo/venv/bin/python /root/neo/Project-Neo/router/neo_router.py --config /root/neo/Project-Neo/router/router_models.json
+Restart=no
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

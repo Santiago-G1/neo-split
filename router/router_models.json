@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "host": "0.0.0.0",
+  "port": 8088,
+  "api_key": "",
+  "default_model": "qwen4",
+  "auto_swap": false,
+  "request_timeout_seconds": 3600,
+  "health_timeout_seconds": 2.0,
+  "poll_seconds": 0.5,
+  "backends": {
+    "qwen4": {
+      "base_url": "http://127.0.0.1:8080",
+      "health_path": "/health",
+      "service": "neo-server",
+      "start_timeout_seconds": 300,
+      "stop_timeout_seconds": 60
+    },
+    "muse": {
+      "base_url": "http://127.0.0.1:8090",
+      "health_path": "/health",
+      "service": "muse-server",
+      "start_timeout_seconds": 300,
+      "stop_timeout_seconds": 60
+    }
+  },
+  "models": {
+    "qwen4": {
+      "backend": "qwen4",
+      "upstream_model": "qwen4-35b-a3b",
+      "aliases": ["qwen4", "qwen4-35b-a3b", "Qwen4-35B-A3B-Uncensored-IQ4_XS", "local/Qwen4-35B-A3B-Uncensored-IQ4_XS"],
+      "context_length": 491520,
+      "capabilities": ["text", "vision", "tools", "reasoning", "streaming"]
+    },
+    "museglimmer": {
+      "backend": "muse",
+      "upstream_model": "Muse-Glimmer-1.5-30B",
+      "aliases": ["museglimmer", "Muse-Glimmer-1.5-30B", "muse"],
+      "context_length": 262144,
+      "capabilities": ["text", "tools", "reasoning", "streaming"]
+    }
+  }
+}
