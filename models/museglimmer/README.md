@@ -1,94 +1,68 @@
-# Muse Glimmer 1.5 engine in Project-Neo
+# Muse Glimmer engine
 
-This directory contains the **Project-Muse** C++/CUDA engine and its OpenAI
-server front-end, imported from the former `/root/neo/Project-Muse` checkout on
-2026-12-28 (Muse Glimmer 1.5-30B, v18). It is a separate architecture from the
-Qwen4 engine in `engine/`: its own GGUF loader, Q4_K kernels, KV/FWHT path,
-DFlash2 drafter and `muse_probe serve` daemon. The engine does not link ggml or
-llama.cpp. The server's tokenizer helper (`server/muse_tok.cpp`) reads the
-vocabulary through llama.cpp's `libllama`; that is an external library only for
-tokenization, not for inference.
-
-`docs/PROJECT_MUSE.md` is the historical Project-Muse README with the full
-measurement and optimization record. Commands there refer to the old checkout;
-use this README for the integrated layout.
+The Muse Glimmer engine runs Muse-Glimmer-1.5-30B on two Tesla P100 16 GB GPUs
+(sm_60) and exposes an OpenAI-compatible server. It is a separate C++/CUDA
+engine with its own GGUF loader, Q4_K kernels, q8_0 KV cache, DFlash2 drafter
+and `muse_probe` tool. The inference path does not link ggml or llama.cpp; the
+tokenizer helper uses `libllama` for vocabulary only.
 
 ## Layout
 
 ```
 models/museglimmer/
-  CMakeLists.txt          # engine build (sm_60 only)
-  build.sh                # reproducible CUDA 12.8 + clang++/g++ build
-  src/                    # engine sources (Q4_K, attention, DFlash2, serve)
-  server/muse_http.py     # OpenAI-compatible front-end (port 8090)
-  server/muse_tok.cpp     # tokenizer helper (links libllama for vocabulary)
-  server/build_tok.sh     # builds server/muse_tok
-  reference/              # tokenizer/reference helpers from Project-Muse
-  docs/PROJECT_MUSE.md    # historical Project-Muse documentation
+  CMakeLists.txt          # sm_60 build
+  build.sh                # CUDA 12.8 + Clang build
+  src/                    # engine sources
+  server/muse_http.py     # OpenAI-compatible server (port 8090)
+  server/muse_tok.cpp     # tokenizer helper
+  server/build_tok.sh     # tokenizer build
+  reference/              # tokenizer and reference helpers
 ```
 
-Model files stay outside the repository, at their existing paths:
+## Model files
 
-- `/opt/muse-models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`
-- `/opt/muse-models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`
+- Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+- dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+
+Model files are not included. Pass their paths with `--model` and `--drafter`.
 
 ## Build
-
-The production Project-Muse build used CUDA 12.8, `clang++` for C++, `g++` as
-the CUDA host compiler and **sm_60 only**. `build.sh` preserves those defaults:
 
 ```bash
 cd models/museglimmer
 ./build.sh
-# optional: JOBS=2 ./build.sh; CUDA_HOME=... CXX=... CUDAHOSTCXX=... ./build.sh
-./server/build_tok.sh        # needs /opt/llama.cpp headers and libllama (vocabulary only)
+./server/build_tok.sh
 ```
 
-Outputs (ignored by git): `build/muse_probe`, `server/muse_tok`; the server
-creates `server/vocab_pieces.bin` on first start if the cache is absent.
+`./server/build_tok.sh` needs llama.cpp headers and `libllama`; set `LLAMA_DIR`
+if they are not in `/opt/llama.cpp`. Outputs are `build/muse_probe`,
+`server/muse_tok`, and a tokenizer cache created on first start.
 
-`build/muse_probe` is the same executable interface as before (`muse_probe <model>
-probe`, `optest`, `attntest`, `decode`, `specdecode`, `prefill`, `ppl`, ...). See
-`docs/PROJECT_MUSE.md` for the full command list and measurements.
-
-## Server and service
-
-The engine is served by `server/muse_http.py`; it uses the repository's Python
-environment (`/root/neo/venv/bin/python`, which already has Jinja2). The
-in-repo unit is in the repository and was installed as
-`/etc/systemd/system/muse-server.service` on 2026-12-28 over the legacy
-Project-Muse unit (legacy unit backed up; old checkout kept as fallback):
+## Run
 
 ```bash
-sudo cp deploy/muse-server.service /etc/systemd/system/muse-server.service
-sudo systemctl daemon-reload
+cd models/museglimmer
+python3 server/muse_http.py \
+  --model "$MUSE_GGUF" --drafter "$MUSE_DRAFTER" \
+  --binary build/muse_probe --muse-tok server/muse_tok \
+  --host 127.0.0.1
 ```
 
-The unit starts:
+The command above binds to loopback on port 8090. For network access use
+`--host 0.0.0.0` and, where needed, `--api-key`. An example systemd unit is in
+[`deploy/muse-server.service`](../../deploy/muse-server.service); adjust its
+paths to your installation.
 
-```
-/root/neo/venv/bin/python /root/neo/Project-Neo/models/museglimmer/server/muse_http.py
-  --binary /root/neo/Project-Neo/models/museglimmer/build/muse_probe
-  --muse-tok /root/neo/Project-Neo/models/museglimmer/server/muse_tok
-  --tok-cache /root/neo/Project-Neo/models/museglimmer/server/vocab_pieces.bin
-  --host 0.0.0.0 --port 8090 --max-ctx 262144 --max-chunk 128
-  --n-draft 15 --model-id Muse-Glimmer-1.5-30B --reasoning-effort high
-```
+## Performance
 
-`deploy/muse-on.sh` / `deploy/muse-off.sh` perform the manual Qwen4/Muse swap
-through `neo-server` and `muse-server`. The router in `router/` uses the same
-`muse-server` service and `:8090` backend; with `--auto-swap` it starts/stops
-the services on request (never by inactivity). Qwen4 and Muse do not fit in
-VRAM at the same time on the 2×P100 host.
+Reference measurements on 2× Tesla P100 16 GB, single request, q8_0 KV:
 
-## Provenance and constraints
+- **Decode:** 32.57 tokens/s with DFlash2 (`n_draft=15`); 13.88 tokens/s for
+  the greedy target. Measured with a 128-token prompt and 128 steps at 4,096
+  context.
+- **Prefill:** 416.04 tokens/s at 2,048-token prompts and 352.27 tokens/s at
+  512-token prompts. The 2,048-token reference used a 384-token chunk; the
+  server default is `max-chunk 128`.
 
-- Source imported from `/root/neo/Project-Muse` on 2026-12-28; the original
-  checkout is left in place as legacy/backup. The installed `muse-server` unit
-  was switched to the in-repo paths on the same day.
-- No changes were made to the engine sources or `CMakeLists.txt` during import.
-  The `muse_probe` MD5 can differ from the legacy binary because nvcc puts a
-  path-derived hash in anonymous-namespace CUDA symbol names; normalized SASS
-  is identical, and `muse_tok` is byte-identical.
-- sm_60 only; KV q8_0/FWHT, context 262144; greedy Muse server and its current
-  tokenizer/tool-call support are unchanged.
+The engine was integrated from the Project-Muse project. See the repository
+[README](../../README.md) for the overall model table and limits.

@@ -1,17 +1,16 @@
 # Vision port to Project-Neo — mmproj qwen3vl_merger
 
-> Translator's note: translated from the original Spanish notes. Paths, code blocks and measurements are kept as recorded.
-
-Status: **implemented and in production** (2026-12-14). Neo encodes 768² images in **0.687 s** on
-GPU0 (mean of 3, best of 3) and injects them into the prefill; the oracle (`libmtmd` from `/opt`) validates the
-contract. What follows separates **measured** (command + date), **inferred** (arithmetic) and **source**
-(llama.cpp file).
+Historical engineering notes for the vision path. See the repository README
+for current usage. Neo encodes 768² images in **0.687 s** on GPU0 (mean of 3,
+best of 3) and injects them into the prefill; the oracle (`libmtmd`) validates
+the contract. Measurements separate **measured** (command + date), **inferred**
+(arithmetic) and **source** (llama.cpp file).
 
 ---
 
 ## 1. The projector's real contract (corrects the 2026-12-14 specification)
 
-Read from the GGUF (`/root/neo/vision/gguf_dump.py`) and from the mtmd code. The four corrections
+Read from the GGUF and from the mtmd code. The four corrections
 marked with ⚠ are the ones that change the result:
 
 | key / tensor | value |
@@ -42,7 +41,7 @@ File: 899,283,200 B; 334 tensors.
 
 `ggml` applies the graph's "spatial merge" as a chain `permute → cont_4d → reshape_4d →
 permute → cont_3d` that **reorders the rows** (it does not mix channels). The exact map, checked by
-reproducing the chain with `ggml` (`/root/neo/vision/test_perm.cpp`, output `p=0→(0,0) 1→(1,0)
+reproducing the chain with `ggml` (output `p=0→(0,0) 1→(1,0)
 2→(0,1) 3→(1,1)`, 0 rows with more than one source patch) is
 
 ```
@@ -126,7 +125,7 @@ order; a fifth returns 400). Only with `--layer-split`.
 
 ## 5. Oracle
 
-`/root/neo/vision/dump_img_embd.cpp` (copy in `engine/tools/`), linked against
+`engine/tools/dump_img_embd.cpp`, linked against
 `/opt/llama.cpp/build/bin/libmtmd.so` (read-only):
 
 ```bash
@@ -291,28 +290,20 @@ Sweep of 9 odd cases through the real endpoint (`vision/stress_images.py`), two 
 
 ### Encoded-image cache (server)
 
-The two-card split **does not reuse prefix**, so a conversation that keeps the image in
-the history would re-encode it every turn. The server caches the rows by `sha256(bytes)` **and by `sha256(pixels)`** (LRU of 8 keys, ~5 MB each
+To avoid re-encoding images when a conversation keeps them in the history, the server caches the rows by `sha256(bytes)` **and by `sha256(pixels)`** (LRU of 8 keys, ~5 MB each
 row), so a client that re-saves the same image with another compression also hits (measured: original PNG
 2.81 s → re-saved PNG 2.04 s, `cache hit (same pixels)`), and the responses are **identical**
 with and without the cache (checked at temperature 0: same sentence). Measured: cold request 5.55 s; repeated with the same image 5.47 s and the log goes from
 `encode 565 ms` to `cache hit, encode skipped`. In an N-turn conversation with the same image,
 N×0.57 s are saved.
 
-## 8. Integration and operation
+## 8. Integration notes
 
-- Production: `neo-server.service`, lib `engine/build/libsolo_api.so` (build `build-vision`),
+- Reference configuration: `neo-server.service` with `engine/build/libsolo_api.so` (build `build-vision`),
   `SOLO_NGRAM=ssd`, `SOLO_GEMM_H2=0`, `--ctx 294912 --batch 2048 --layer-split 17`.
 - The projector is loaded once at startup (≈0.9 GB on GPU0, +2 s startup) and **warmed up with a
   256×256 gray image** (82 ms, measured in the log: `vision warm-up 256x256 -> 64 rows in 82 ms`), so a
   broken projector is visible at startup and the first real request does not pay CUDA module loading.
-- Rollback (copies in `/root/neo/vision/backups/`): `cp /root/neo/vision/backups/libsolo_api.so.bak-novision
-  engine/build/libsolo_api.so && cp /root/neo/vision/backups/server_solo_server.py.bak-vision
-  server/solo_server.py && cp /root/neo/vision/backups/server_tool_calls.py.bak-vision
-  server/tool_calls.py && systemctl restart neo-server`. The original sources are in the same
-  directory (`engine_src_model.cu.bak-vision`, `engine_src_model.h.bak-vision`,
-  `engine_src_split_api.cpp.bak-vision`, `engine_CMakeLists.txt.bak-vision`).
-- The patch remains **uncommitted**, as the operator requested.
 
 ---
 
@@ -321,36 +312,8 @@ N×0.57 s are saved.
 1. **0.687 s > 0.6 s**: the fused attention kernel is missing (above).
 2. ~~One image per request~~: done 2026-12-14 (up to 4, see §4).
 3. Only `--layer-split` (the single-card `Engine` path does not expose the vision API).
-4. Preprocessing is Python; with PIL 13 and numpy 2.5 in `/root/neo/venv` it takes ~25 ms, but it is not
+4. Preprocessing is Python; with PIL 13 and numpy 2.5 it takes ~25 ms, but it is not
    overlapped with the encoding.
 5. `SOLO_IMAGE_MAX_TOKENS=1024` raises the resolution of large images above what
-   llama-server sees with `--image-min-tokens 128`; if the operator wants the same framing, set it to 128
+   llama-server sees with `--image-min-tokens 128`; to match that framing, set it to 128
    (fewer tokens, less VRAM, less detail in small text).
-
-## 12. Production and connection to Hermes / Bifrost (2026-12-14)
-
-**Neo serves text and images on the same endpoint** (`http://0.0.0.0:8080/v1`, OpenAI-compatible). Hermes' path
-needs no configuration change: it already points here and the model is the same for both
-modalities.
-
-Wiring verified (read-only; no credentials printed):
-
-| piece | state |
-|---|---|
-| `neo-server.service` | `active`, `enabled` (starts at boot), `--ctx 294912 --batch 2048 --layer-split 17 --no-mtp --no-lookup --no-key-on-network` |
-| Neo `/v1/models` | returns `qwen4-35b-a3b` |
-| Neo with Hermes' ids | `Qwen4-35B-A3B-UD-IQ4_XS` and `local/Qwen4-35B-A3B-Uncensored-IQ4_XS` → **200** (the server accepts any id: there is a single loaded model) |
-| Bifrost (4000) | provider `local` → `http://192.168.10.26:8080`; provider key with `models_json=["*"]` |
-| Bifrost → virtual keys | `vk-agent` (hermes-agent) with `allowed_models = ["Qwen4-35B-A3B-UD-IQ4_XS","Qwen4-35B-A3B-Uncensored-IQ4_XS"]`, active |
-| Hermes (9119) | `model.provider: bifrost`, `base_url: http://bifrost:4000/v1`, `api_mode: chat_completions`, `key_env: BIFROST_API_KEY`; no separate vision model (the `vision` tool uses the same model) |
-
-**The only thing pending, and it is a credentials issue, not a code one:** the `BIFROST_API_KEY` in
-`/opt/docker/hermes/agent.env` (25 characters) **does not correspond to any Bifrost virtual key** (the ones in
-the DB are 54); Bifrost rejects it with `access not found. The provided credential does not exist or has been
-revoked`. In addition, the running Hermes process does not carry that variable in its environment, so the effective key
-comes from somewhere else. To close the end-to-end test, put the value of `vk-agent` (Bifrost dashboard →
-Governance → Virtual Keys → hermes-agent) in that file —or re-render it from the Ansible vault— and
-restart the container. Neither the Bifrost DB nor any credential has been touched.
-
-It was also verified that **image tokens do not penalize the prefill**: 2.28 ms/token with 576 image tokens against
-2.93 ms/token in a text-only prompt of the same order.

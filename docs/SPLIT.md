@@ -1,20 +1,9 @@
-# Neo layer split — how to use it and what was measured
+# Qwen4 split-path measurements
 
-> Translator's note: translated from the original Spanish notes. Paths, code blocks and measurements are kept as recorded.
-
-**Date:** 2026-12-13 · **Model:** SC117 abliterated UD-IQ4_XS + PLE IQ4_NL · **2× P100 16 GB**
-
-## Starting
-
-```bash
-/root/neo/run-split-server.sh            # 127.0.0.1:8094, ctx 294912, split 17/23
-PORT=8095 CTX=262144 /root/neo/run-split-server.sh
-```
-
-It needs `/root/neo/venv` with `jinja2`, `tokenizers` and `numpy`. The script sets
-`SOLO_NGRAM=ssd` and `SOLO_GEMM_H2=0` (the tested values).
-
-Production (`llama-server`, port 8080) is **not touched**; the split is a separate process.
+Historical engineering notes for the two-card layer split. See the
+[repository README](../README.md) for current usage. The reference
+measurements below use 2× Tesla P100 16 GB cards, a Qwen4-35B-A3B IQ4_XS
+reference build with the PLE IQ4_NL table, and q8_0 KV. Measured December 2026.
 
 ## Tested configuration
 
@@ -39,22 +28,14 @@ Production (`llama-server`, port 8080) is **not touched**; the split is a separa
 
 ## Limitations
 
-- No MTP, no draft, no parking/handover; one request at a time.
+- These measurements predate the current worker, MTP and snapshot features;
+  see the root README for current serving behavior.
 - Short-prompt prefill is below llama.cpp (the layer split does not split inside the chunk).
 - Quality: on par in prose (KL 0.04 nats), worse on URLs/tables/code.
-- No vision (production keeps it).
-
-## Files
-
-- Engine patch: `/root/neo/layersplit.patch` (uncommitted).
-- Reports: `INFORME-FASE-0.md`, `INFORME-FASE-2*.md`, `INFORME-PPL-2.md`,
-  `INFORME-CALIDAD-3..6.md`, `INFORME-NEO.md`.
-- Tools: `ref_logits`, `ref_tokenize`, `ref_ppl`, `solo_split --dump`.
 
 ## Speculative draft on the split path (Dec 14)
 
-Decode without draft: 64-66 t/s. Bandwidth ceiling: 19.56 GB of weights per token / 1.46 TB/s (two P100) ≈ 74 t/s;
-with 64-66 t/s it already uses ~87 % of the ceiling, so the only thing that breaks it is validating several tokens per pass.
+Decode without draft: 64-66 t/s.
 
 - **N-gram lookup** (3 tokens, index over `seq`, adaptive K with the cost table and the observed acceptance; the same
   model used by the single-card `Generator`): on by default in the split
@@ -73,8 +54,8 @@ with 64-66 t/s it already uses ~87 % of the ceiling, so the only thing that brea
   Measured: 58 % acceptance, 126 steps for 200 tokens, **66.2 vs 67.1 t/s**: the draft (MTP block + 32k-row
   head) costs almost what it saves. No net gain; it stays off.
 - **Stop token**: `solo_split_step` now returns the stop token (EOG or marker) to the server instead of
-  swallowing it; the server classifies it (`finish_reason` = `stop` / `tool_calls`). Before, every natural response
-  ended as `length` (Hermes: "reply cut short").
+  swallowing it; the server classifies it (`finish_reason` = `stop` / `tool_calls`). Before, natural responses
+  ended as `length`.
 - **Per-request log** (`SOLO_TIMING_LOG=0` turns it off): `solo: prompt N in X ms (Y t/s), out N in X ms
   (Z t/s), draft A/B`.
 
@@ -94,9 +75,9 @@ speculation: A(draft i+1) overlapped with B(i)).
 
 With `SOLO_NGRAM=ssd` the PLE table (11.5 GB) is mmap'ed with `MADV_RANDOM`; each token reads 16 random rows
 (128 values each). Measured (`SOLO_DBG_EMBED=1`): **~1.4 ms/token in decode** and **80-900 ms per short prefill
-chunk** (depending on the page cache). On the CT (12 GB of RAM, 11.5 GB table) the page cache does not keep it.
+chunk** (depending on the page cache). On a 12 GB host the page cache does not keep it.
 A thread pool was tried to parallelize the page faults of the 16 rows: no measurable gain and more variance
-(reverted, backup `model.cu.bak-plepar-20261214`).
+(reverted).
 
 ## GEMM vs matvec threshold in short prefill (measured, not adopted)
 
@@ -104,7 +85,7 @@ A thread pool was tried to parallelize the page faults of the 16 rows: no measur
 205-331 ms (−35 %), T=64: 451-455 ms → 407 ms (−10 %), T≥128 unchanged (ABBA, 2 rounds). But standard PPL
 (`--ppl-chunk 512 --ppl-max 30 --ppl-group 32`, T=32 per forward) goes from **5.5632 to 5.5827** (the multi-column
 matvec uses half2). With `SOLO_HALF2=0` PPL returns to **5.5615** but it only wins at T≈26-40 and loses at
-T=64 (577 vs 450 ms). Hermes suffixes are 40-400 tokens → marginal benefit; the operator default (17) was left.
+T=64 (577 vs 450 ms). Instruction suffixes are 40-400 tokens → marginal benefit; the default (17) was left.
 
 ## Cross-card speculative pipeline (Dec 14, active)
 
@@ -136,7 +117,6 @@ With the pipeline, a hit step is max(A, B); with 17/23, B (23 layers) is the bot
   20/20 = 96.0-97.5 t/s (97.6 / 97.4) → **+10 % over 17/23**; 18-20 within noise.
 - prefill: T=2048 4.63 s (20/20) vs 4.80 s (17/23), no regression.
 - VRAM at ctx 294,912: GPU0 9.59 GB weights + 1.60 KV + vision, free 4487 MiB; GPU1 9.97 + 1.60, free 4125 MiB.
-- unit backups: `/root/neo/vision/neo-server.service.bak-split17-20261214`.
 - 1-gram fallback in the pipeline (if 3-grams and 2-grams fail, the follower of the last occurrence of the
   same token): 169 drafts / 138 hits vs 150 / 130; the gain is within noise (~1-2 %); a miss costs 0.1 ms of
   rollback.

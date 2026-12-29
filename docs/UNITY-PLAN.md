@@ -1,6 +1,7 @@
 # Project Neo Unity: execution plan
 
-Status: **for approval**. Nothing below is implemented yet.
+Historical design notes. The multi-card path is implemented in the current
+release; see [CHANGELOG.md](../CHANGELOG.md). This plan is kept for design context.
 Base: `public` @ `213fcb7` (Project Neo 0.4.0), `VERSION` already 0.5.0.
 
 ## 1. Goal
@@ -178,7 +179,7 @@ and keeps the single-card fields for compatibility.
 
 ### 9.3 Regression gate (user requirement)
 
-Run on Gup-Server, 3x P100, stock clocks, 175 W, 64K context:
+Run on the reference host, 3x P100, stock clocks, 175 W, 64K context:
 
 1. **Single card, Unity vs 0.4.0**: `bench/ab.sh` alternating A/B, `fresh` + `edits`, plus `ctx_speed` 2K/8K.
    Gate: prefill and decode within the noise of the A/B (the 0.4.0 runs set the noise band; no regression outside it).
@@ -200,8 +201,7 @@ Run on Gup-Server, 3x P100, stock clocks, 175 W, 64K context:
 | 5 | `./neo` multi-card, doctor | `setup: several cards` |
 | 6 | Tests, regression gate, long context, README/CHANGELOG | `Project Neo Unity 0.5.0` |
 
-Every phase is a separate commit on `public` in this clone; the 0.4.0 commit `213fcb7` is the rollback point. No
-GitHub remote is added and nothing is pushed.
+Every phase is a separate commit; the 0.4.0 commit `213fcb7` is the rollback point.
 
 ## 11. Risks
 
@@ -213,7 +213,7 @@ GitHub remote is added and nothing is pushed.
 | Global eviction across workers is new logic on a proven path | `reclaim` only runs when the store is already over budget; 0.4.0's behaviour is the default when one worker is used. |
 | Host memory: 3 cards x 768K conversations + 41 GB table | Test at 64K; the budget is one number for the shared store and is reported by `/stats`. |
 
-## 12. Results (Gup-Server, 3x P100, stock clocks, 175 W)
+## 12. Results (reference host, 3x P100, stock clocks, 175 W)
 
 ### One card: Unity against 0.4.0, alternating, 64K context
 
