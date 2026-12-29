@@ -115,8 +115,8 @@ struct DFlashDraft::Impl {
         int rows_cap = 0;
         int cursor = 0;
         cudaStream_t copy_stream = nullptr;
-        cudaEvent_t ev[3] = {};
-        uint8_t * stage[3] = {};
+        cudaEvent_t ev[9] = {};
+        uint8_t * stage[9] = {};
     };
     AsyncState async_state;
     struct KvHotCache {
@@ -273,7 +273,7 @@ struct DFlashDraft::Impl {
             cudaStreamSynchronize(async_state.copy_stream);
             cudaStreamDestroy(async_state.copy_stream);
         }
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 9; ++k) {
             if (async_state.ev[k]) cudaEventDestroy(async_state.ev[k]);
             if (async_state.stage[k]) cudaFree(async_state.stage[k]);
             async_state.ev[k] = nullptr;
@@ -295,13 +295,13 @@ struct DFlashDraft::Impl {
         cudaSetDevice(0);
         ck(cudaStreamCreateWithFlags(&async_state.copy_stream, cudaStreamNonBlocking),
            "draft async stream");
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 9; ++k) {
             ck(cudaEventCreateWithFlags(&async_state.ev[k], cudaEventDisableTiming),
                "draft async event");
         }
         const size_t stride = (size_t) n_kv * 4 * 34;
         const size_t bytes = (size_t) n_layer * 2 * (size_t) max_rows * stride;
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 9; ++k) {
             ck(cudaMalloc(&async_state.stage[k], bytes), "draft async stage");
         }
         async_state.init = true;
@@ -506,7 +506,7 @@ struct DFlashDraft::Impl {
             throw std::runtime_error("draft: bad save_rows_async range");
         }
         if (!async_state.init || rows > async_state.rows_cap) init_async_state(rows);
-        if (async_state.cursor >= 3) wait_kv_saves();
+        if (async_state.cursor >= 9) wait_kv_saves();
         const int slot = async_state.cursor++;
         cudaSetDevice(0);
         const size_t stride = (size_t) n_kv * 4 * 34;

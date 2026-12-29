@@ -123,8 +123,8 @@ struct MuseEngine::Impl {
         int rows_cap = 0;
         int cursor = 0;
         cudaStream_t copy_stream[2] = {nullptr, nullptr};
-        cudaEvent_t ev[3][2] = {};
-        uint8_t * stage[3][2] = {};
+        cudaEvent_t ev[9][2] = {};
+        uint8_t * stage[9][2] = {};
     };
     AsyncState async_state;
     struct SwCache {
@@ -539,7 +539,7 @@ struct MuseEngine::Impl {
         for (int s = 0; s < 2; ++s) {
             cudaSetDevice(s);
             if (async_state.copy_stream[s]) cudaStreamSynchronize(async_state.copy_stream[s]);
-            for (int k = 0; k < 3; ++k) {
+            for (int k = 0; k < 9; ++k) {
                 if (async_state.ev[k][s]) cudaEventDestroy(async_state.ev[k][s]);
                 async_state.ev[k][s] = nullptr;
                 if (async_state.stage[k][s]) cudaFree(async_state.stage[k][s]);
@@ -566,7 +566,7 @@ struct MuseEngine::Impl {
                "engine async stream");
         }
         for (int s = 0; s < 2; ++s) {
-            for (int k = 0; k < 3; ++k) {
+            for (int k = 0; k < 9; ++k) {
                 cudaSetDevice(s);
                 ck(cudaEventCreateWithFlags(&async_state.ev[k][s], cudaEventDisableTiming),
                    "engine async event");
@@ -580,7 +580,7 @@ struct MuseEngine::Impl {
         }
         for (int s = 0; s < 2; ++s) {
             cudaSetDevice(s);
-            for (int k = 0; k < 3; ++k) {
+            for (int k = 0; k < 9; ++k) {
                 if (dev_bytes[s] > 0) {
                     ck(cudaMalloc(&async_state.stage[k][s], dev_bytes[s]), "engine async stage");
                 }
@@ -1813,7 +1813,7 @@ struct MuseEngine::Impl {
             throw std::runtime_error("begin_save_swa_rows_async: bad range");
         }
         if (!async_state.init || rows > async_state.rows_cap) init_async_state(rows);
-        if (async_state.cursor >= 3) wait_state_saves();
+        if (async_state.cursor >= 9) wait_state_saves();
         const int slot = async_state.cursor++;
         struct Seg {
             const LayerDev * L;
