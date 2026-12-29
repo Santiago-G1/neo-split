@@ -230,10 +230,12 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         int kv_start = 0;  // rows below this still live in the GPU prefix
         int lcp = 0;
         int hot_slot = -1;
+        uint64_t chain_id = 0;
         uint64_t last_used = 0;
     };
     std::vector<Checkpoint> checkpoints;
     uint64_t checkpoint_clock = 0;
+    uint64_t chain_clock = 0;
     auto state_pool = std::make_shared<StateBlockPool>();
     if (prefix_cache_enabled) {
         const int pre = std::min(max_checkpoints, 32);
@@ -486,6 +488,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 Checkpoint cp;
                 cp.prompt = sids;
                 cp.kv_start = n;
+                cp.chain_id = 0;
                 cp.last_used = ++checkpoint_clock;
                 cp.logits = logits;
                 build_state_blocks(cp, -1, 0, n);
@@ -612,15 +615,20 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 for (;;) {
                     best = choose_best();
                     if (checkpoints.empty() || projected_kv_bytes() <= kv_budget) break;
+                    std::map<uint64_t, int> chain_counts;
+                    for (const auto & cp : checkpoints) ++chain_counts[cp.chain_id];
                     int victim = -1;
                     uint64_t oldest = ~0ull;
-                    for (int i = 0; i < (int) checkpoints.size(); ++i) {
-                        if (i == best) continue;
-                        const auto & cp = checkpoints[i];
-                        const int first_host = std::min(cp.lcp, cp.kv_start);
-                        if (first_host < (int) cp.prompt.size() && cp.last_used <= oldest) {
-                            oldest = cp.last_used;
-                            victim = i;
+                    for (int pass = 0; pass < 2 && victim < 0; ++pass) {
+                        for (int i = 0; i < (int) checkpoints.size(); ++i) {
+                            if (i == best) continue;
+                            const auto & cp = checkpoints[i];
+                            if (pass == 0 && chain_counts[cp.chain_id] <= 1) continue;
+                            const int first_host = std::min(cp.lcp, cp.kv_start);
+                            if (first_host < (int) cp.prompt.size() && cp.last_used <= oldest) {
+                                oldest = cp.last_used;
+                                victim = i;
+                            }
                         }
                     }
                     if (victim < 0) break;
@@ -764,16 +772,32 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 Checkpoint cp;
                 cp.prompt = ids;
                 cp.kv_start = (int) ids.size();
+                if (best >= 0 && checkpoints[best].chain_id != 0) {
+                    cp.chain_id = checkpoints[best].chain_id;
+                } else {
+                    cp.chain_id = ++chain_clock;
+                }
                 cp.last_used = ++checkpoint_clock;
                 cp.logits = logits;
                 build_state_blocks(cp, best, prev_len, n_prompt);
                 assign_hot_slot(cp, best);
                 checkpoints.push_back(std::move(cp));
                 while ((int) checkpoints.size() > max_checkpoints) {
-                    int victim = 0;
-                    for (int i = 1; i < (int) checkpoints.size(); ++i) {
-                        if (checkpoints[i].last_used < checkpoints[victim].last_used) victim = i;
+                    std::map<uint64_t, int> chain_counts;
+                    for (const auto & c : checkpoints) ++chain_counts[c.chain_id];
+                    int victim = -1;
+                    uint64_t oldest = ~0ull;
+                    for (int pass = 0; pass < 2 && victim < 0; ++pass) {
+                        for (int i = 0; i < (int) checkpoints.size(); ++i) {
+                            const auto & c = checkpoints[i];
+                            if (pass == 0 && chain_counts[c.chain_id] <= 1) continue;
+                            if (c.last_used <= oldest) {
+                                oldest = c.last_used;
+                                victim = i;
+                            }
+                        }
                     }
+                    if (victim < 0) victim = 0;
                     recycle_checkpoint(checkpoints[victim]);
                     checkpoints.erase(checkpoints.begin() + victim);
                 }
