@@ -217,6 +217,35 @@ Request fields: `max_tokens` (or `max_completion_tokens`, `n_predict`), `tempera
 Sampling defaults come from the GGUF's `general.sampling.*` keys when present (otherwise temperature 1.0,
 top-p 1.0, top-k off).
 
+## Multi-model router (Qwen4 + Muse Glimmer)
+
+`router/` adds one OpenAI-compatible endpoint that can route to this Qwen4 server and to the
+Project-Muse server without changing either engine. The model registry lives in
+`router/router_models.json` (`qwen4` and `museglimmer`), and `router/neo_router.py` is a pure
+standard-library proxy in manual mode; `auto_swap` is off by default. With `--auto-swap`, a request
+for the other model waits for in-flight requests, then stops the old service and starts the new one
+(request-driven, never idle-driven). The router is optional and additive: the production
+`neo-server` argv, engine and port 8080 stay unchanged.
+
+See [`router/README.md`](router/README.md) for endpoints, model aliases, manual vs auto-swap behavior,
+the systemd unit and tests. Qwen4 and Muse are still served by separate engines (the Muse engine
+source is in [`models/museglimmer/`](models/museglimmer/README.md)); only the API/queue/lifecycle
+layer is shared.
+
+## Muse Glimmer engine
+
+The Project-Muse C++/CUDA engine for Muse Glimmer 1.5 is vendored under
+[`models/museglimmer/`](models/museglimmer/README.md), with its OpenAI server, tokenizer helper and
+reference tools. It is a separate architecture from Qwen4: its own GGUF loader, Q4_K kernels,
+KV/FWHT path, DFlash2 drafter and `muse_probe serve` daemon. It does not link ggml or llama.cpp for
+inference (only the tokenizer helper uses llama.cpp's vocabulary library).
+
+Build it from the repository with `models/museglimmer/build.sh` (CUDA 12.8, sm_60, clang++/g++ as
+the original Project-Muse build). The server runs through
+[`deploy/muse-server.service`](deploy/muse-server.service) using the in-repo binary and
+`models/museglimmer/server/muse_http.py`. The model files stay external under `/opt/muse-models/`.
+The router in `router/` treats this in-repo Muse server as its `museglimmer` backend.
+
 ## Context, KV and memory
 
 The homelab runs `--ctx 294912` with KV q8_0. The KV is kept on the cards: at 20/20 it is 1.60 GB per card.
@@ -312,6 +341,11 @@ exist in the engine; `engine/build/solo_cli` runs it without the server.
 | `server/vision_pre.py` | Pillow-compatible bicubic preprocess and image token sizing |
 | `server/tool_calls.py`, `server/serving.py` | tool-call parsing and request/stream helpers |
 | `deploy/neo-server.service` | the homelab systemd unit (copy of `/etc/systemd/system/neo-server.service`) |
+| `models/museglimmer/` | in-repo Project-Muse engine (C++/CUDA), OpenAI server, tokenizer helper and reference tools |
+| `router/` | multi-model OpenAI router (Qwen4 + Project-Muse): model registry, queue and optional service swap |
+| `deploy/neo-router.service` | disabled-by-default systemd unit for the router |
+| `deploy/muse-server.service` | Muse server unit pointing at the in-repo engine (installed 2026-12-28; legacy unit backed up) |
+| `deploy/muse-on.sh`, `deploy/muse-off.sh` | manual Qwen4/Muse swap scripts |
 | `bench/split/` | standalone harnesses that link `libsolo_api` (split decode/draft and prefill) |
 | `docs/SPLIT.md` | layer-split measurements, experiment history and negative results |
 | `docs/VISION-PORT.md` | vision contract, validation, optimization history and production measurements |
