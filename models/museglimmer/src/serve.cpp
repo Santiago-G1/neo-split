@@ -231,11 +231,14 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         int lcp = 0;
         int hot_slot = -1;
         uint64_t chain_id = 0;
+        uint64_t id = 0;
+        std::vector<uint64_t> prefix_ids;
         uint64_t last_used = 0;
     };
     std::vector<Checkpoint> checkpoints;
     uint64_t checkpoint_clock = 0;
     uint64_t chain_clock = 0;
+    uint64_t checkpoint_id_clock = 0;
     auto state_pool = std::make_shared<StateBlockPool>();
     if (prefix_cache_enabled) {
         const int pre = std::min(max_checkpoints, 32);
@@ -489,6 +492,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 cp.prompt = sids;
                 cp.kv_start = n;
                 cp.chain_id = 0;
+                cp.id = ++checkpoint_id_clock;
                 cp.last_used = ++checkpoint_clock;
                 cp.logits = logits;
                 build_state_blocks(cp, -1, 0, n);
@@ -565,24 +569,23 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 auto projected_kv_bytes = [&]() {
                     size_t total = unique_kv_bytes();
                     std::vector<std::vector<std::pair<int, int>>> ranges(checkpoints.size());
+                    std::map<uint64_t, int> by_id;
                     for (int i = 0; i < (int) checkpoints.size(); ++i) {
+                        by_id[checkpoints[i].id] = i;
                         for (const auto & b : checkpoints[i].kv_blocks) {
                             ranges[i].push_back({b->start, b->rows});
                         }
                     }
                     for (int i = 0; i < (int) checkpoints.size(); ++i) {
                         const auto & cp = checkpoints[i];
-                        const int len = (int) cp.prompt.size();
                         const int c = cp.lcp;
                         const int old_start = cp.kv_start;
                         if (c >= old_start) continue;
                         std::vector<std::pair<int, int>> cands;
-                        for (int j = 0; j < (int) checkpoints.size(); ++j) {
-                            if (j == i) continue;
-                            const auto & d = checkpoints[j];
-                            if (d.prompt.size() > cp.prompt.size()) continue;
-                            if (!std::equal(d.prompt.begin(), d.prompt.end(), cp.prompt.begin())) continue;
-                            for (const auto & r : ranges[j]) {
+                        for (uint64_t pid : cp.prefix_ids) {
+                            auto it = by_id.find(pid);
+                            if (it == by_id.end() || it->second == i) continue;
+                            for (const auto & r : ranges[it->second]) {
                                 if (r.first >= c && r.first + r.second <= old_start) {
                                     cands.push_back(r);
                                 }
@@ -636,6 +639,8 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                     checkpoints.erase(checkpoints.begin() + victim);
                 }
                 best = choose_best();
+                std::map<uint64_t, int> by_id;
+                for (int j = 0; j < (int) checkpoints.size(); ++j) by_id[checkpoints[j].id] = j;
                 for (int ci = 0; ci < (int) checkpoints.size(); ++ci) {
                     auto & cp = checkpoints[ci];
                     const int len = (int) cp.prompt.size();
@@ -643,11 +648,11 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                     const int old_start = cp.kv_start;
                     if (c >= old_start) continue;
                     std::vector<std::shared_ptr<KvBlock>> cands;
-                    for (int j = 0; j < (int) checkpoints.size(); ++j) {
-                        if (j == ci) continue;
-                        const auto & d = checkpoints[j];
-                        if (d.kv_blocks.empty() || d.prompt.size() > cp.prompt.size()) continue;
-                        if (!std::equal(d.prompt.begin(), d.prompt.end(), cp.prompt.begin())) continue;
+                    for (uint64_t pid : cp.prefix_ids) {
+                        auto it = by_id.find(pid);
+                        if (it == by_id.end() || it->second == ci) continue;
+                        const auto & d = checkpoints[it->second];
+                        if (d.kv_blocks.empty()) continue;
                         for (const auto & b : d.kv_blocks) {
                             if (b->start >= c && b->start + b->rows <= old_start) {
                                 cands.push_back(b);
@@ -772,8 +777,15 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 Checkpoint cp;
                 cp.prompt = ids;
                 cp.kv_start = (int) ids.size();
-                if (best >= 0 && checkpoints[best].chain_id != 0) {
-                    cp.chain_id = checkpoints[best].chain_id;
+                cp.id = ++checkpoint_id_clock;
+                if (best >= 0) {
+                    cp.prefix_ids = checkpoints[best].prefix_ids;
+                    cp.prefix_ids.push_back(checkpoints[best].id);
+                    if (checkpoints[best].chain_id != 0) {
+                        cp.chain_id = checkpoints[best].chain_id;
+                    } else {
+                        cp.chain_id = ++chain_clock;
+                    }
                 } else {
                     cp.chain_id = ++chain_clock;
                 }
