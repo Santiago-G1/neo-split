@@ -179,9 +179,9 @@ int serve_loop(const std::string & model, const std::string & draft_path,
     }();
     const int hot_slots = []() {
         const char * e = std::getenv("MUSE_HOT_STATES");
-        int v = e ? std::atoi(e) : 5;
+        int v = e ? std::atoi(e) : 8;
         if (v < 0) v = 0;
-        if (v > 5) v = 5;
+        if (v > 8) v = 8;
         return v;
     }();
     const bool prefix_debug = []() {
@@ -231,6 +231,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         int lcp = 0;
         int hot_slot = -1;
         bool shared_prefix = false;
+        bool chain_head = false;
         uint64_t chain_id = 0;
         uint64_t id = 0;
         std::vector<uint64_t> prefix_ids;
@@ -396,12 +397,28 @@ int serve_loop(const std::string & model, const std::string & draft_path,
     };
     auto assign_hot_slot = [&](Checkpoint & cp, int parent) {
         if (!ensure_hot_cache()) return;
+        auto free_slot = [&]() {
+            std::vector<char> used((size_t) hot_slots, 0);
+            for (const auto & c : checkpoints) {
+                if (c.hot_slot >= 0 && c.hot_slot < hot_slots) used[(size_t) c.hot_slot] = 1;
+            }
+            for (int i = 0; i < hot_slots; ++i) {
+                if (!used[(size_t) i]) return i;
+            }
+            return -1;
+        };
         int slot = -1;
+        int parent_hot = -1;
         if (parent >= 0 && parent < (int) checkpoints.size() &&
-            !checkpoints[parent].shared_prefix && checkpoints[parent].hot_slot >= 0) {
-            slot = checkpoints[parent].hot_slot;
+            !checkpoints[parent].shared_prefix) {
+            parent_hot = checkpoints[parent].hot_slot;
+        }
+        slot = free_slot();
+        if (slot < 0 && parent_hot >= 0) {
+            slot = parent_hot;
             checkpoints[parent].hot_slot = -1;
-        } else if (cp.chain_id != 0) {
+        }
+        if (slot < 0 && cp.chain_id != 0) {
             for (auto & c : checkpoints) {
                 if (c.chain_id == cp.chain_id && c.hot_slot >= 0) {
                     slot = c.hot_slot;
@@ -411,34 +428,33 @@ int serve_loop(const std::string & model, const std::string & draft_path,
             }
         }
         if (slot < 0) {
-            std::vector<char> used((size_t) hot_slots, 0);
-            for (const auto & c : checkpoints) {
-                if (c.hot_slot >= 0 && c.hot_slot < hot_slots) used[(size_t) c.hot_slot] = 1;
-            }
-            for (int i = 0; i < hot_slots; ++i) {
-                if (!used[(size_t) i]) { slot = i; break; }
-            }
-            if (slot < 0) {
-                for (int pass = 0; pass < 2 && slot < 0; ++pass) {
-                    uint64_t oldest = ~0ull;
-                    int victim = -1;
-                    for (int i = 0; i < (int) checkpoints.size(); ++i) {
-                        const auto & c = checkpoints[i];
-                        if (pass == 0 && c.shared_prefix) continue;
-                        if (c.hot_slot >= 0 && c.hot_slot < hot_slots && c.last_used <= oldest) {
-                            oldest = c.last_used;
-                            victim = i;
-                        }
+            for (int pass = 0; pass < 3 && slot < 0; ++pass) {
+                uint64_t oldest = ~0ull;
+                int victim = -1;
+                for (int i = 0; i < (int) checkpoints.size(); ++i) {
+                    const auto & c = checkpoints[i];
+                    if (c.hot_slot < 0 || c.hot_slot >= hot_slots) continue;
+                    if (pass == 0 && (c.chain_head || c.shared_prefix)) continue;
+                    if (pass == 1 && c.shared_prefix) continue;
+                    if (c.last_used <= oldest) {
+                        oldest = c.last_used;
+                        victim = i;
                     }
-                    if (victim >= 0) {
-                        slot = checkpoints[victim].hot_slot;
-                        checkpoints[victim].hot_slot = -1;
-                    }
+                }
+                if (victim >= 0) {
+                    slot = checkpoints[victim].hot_slot;
+                    checkpoints[victim].hot_slot = -1;
                 }
             }
         }
         if (slot >= 0) {
+            if (cp.shared_prefix) {
+                for (auto & c : checkpoints) if (c.shared_prefix) c.chain_head = false;
+            } else if (cp.chain_id != 0) {
+                for (auto & c : checkpoints) if (c.chain_id == cp.chain_id) c.chain_head = false;
+            }
             cp.hot_slot = slot;
+            cp.chain_head = true;
             eng.save_swa_cache(slot);
             draft.save_kv_cache(slot);
         }
