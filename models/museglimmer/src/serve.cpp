@@ -159,7 +159,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
     }();
     const int swa_capacity = prefix_cache_enabled ? eng.swa_capacity() : 0;
     const int draft_capacity = prefix_cache_enabled ? draft.kv_capacity() : 0;
-    constexpr int kStateChunk = 1024;
+    constexpr int kStateChunk = 512;
     const size_t full_row_bytes = prefix_cache_enabled ? eng.full_kv_row_bytes() : 0;
     const size_t kv_budget = []() {
         const char * e = std::getenv("MUSE_SNAP_KV_MB");
