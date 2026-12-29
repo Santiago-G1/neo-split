@@ -26,6 +26,7 @@
 #include <functional>
 #include <iostream>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -702,109 +703,153 @@ int cmd_specdecode(const std::string & model, const std::string & draft_path,
               << " target_ms=" << std::chrono::duration<double, std::milli>(t1 - t0).count()
               << " draft_ms=" << std::chrono::duration<double, std::milli>(t2 - t1).count() << "\n";
 
-    eng.prefill(ids.data(), n_prompt, 0, true, logits.data());
+    const int tail = n_prompt < 2048 + 16 ? n_prompt : 2048 + 16;
+    const int prefix = n_prompt - tail;
+    if (prefix > 0) {
+        eng.set_capture_enabled(false);
+        eng.prefill(ids.data(), prefix, 0, false, nullptr);
+        eng.set_capture_enabled(true);
+        eng.prefill(ids.data() + prefix, tail, prefix, true, logits.data());
+    } else {
+        eng.prefill(ids.data(), n_prompt, 0, true, logits.data());
+    }
     eng.preload_head_split();
     if (const char * f = std::getenv("MUSE_CAP_DUMP")) {
         write_file(f, eng.captured_features(),
                    (size_t) eng.captured_tokens() * eng.capture_layers_count() * 6656 * sizeof(float));
     }
-    draft.inject(eng.captured_features(), eng.captured_tokens(), 0);
+    draft.inject(eng.captured_features(), eng.captured_tokens(), prefix);
     auto argmax = [](const float * v, int n) {
         int best = 0;
         for (int i = 1; i < n; ++i) if (v[i] > v[best]) best = i;
         return best;
     };
+    std::vector<int> nd_phases;
+    if (const char * ph = std::getenv("MUSE_SPEC_NDRAFTS")) {
+        std::stringstream ss(ph);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (!item.empty()) nd_phases.push_back(std::max(1, std::stoi(item)));
+        }
+    }
+    const bool sweep = !nd_phases.empty();
+    if (!sweep) nd_phases.push_back(n_draft);
     std::vector<int> gen;
-    gen.reserve(steps);
+    gen.reserve(sweep ? (size_t) steps * nd_phases.size() + 1 : (size_t) steps);
     int tok = argmax(logits.data(), vocab);
     gen.push_back(tok);
     int pos0 = n_prompt;
-    int rounds = 0, drafted = 0, accepted_total = 0;
-    double ms_draft = 0.0, ms_verify = 0.0, ms_inject = 0.0;
-    double ms_verify_prefill = 0.0, ms_verify_head = 0.0;
     const auto t3 = std::chrono::steady_clock::now();
-    while ((int) gen.size() < steps) {
-        std::vector<int> drafts;
-        const auto td0 = std::chrono::steady_clock::now();
-        draft.draft_greedy(tok, pos0, n_draft, drafts);
-        ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-        const int n_verify = 1 + (int) drafts.size();
-        if (pos0 + n_verify > max_ctx) break;
-        std::vector<int> batch(n_verify);
-        batch[0] = tok;
-        for (int i = 0; i < (int) drafts.size(); ++i) batch[1 + i] = drafts[i];
-        const auto tv0 = std::chrono::steady_clock::now();
-        eng.prefill(batch.data(), n_verify, pos0, false, nullptr);
-        const auto tv1 = std::chrono::steady_clock::now();
-        const int rows = n_verify;
-        std::vector<int> pred_ids(rows);
-        // Pre-inject all verify rows: unaccepted rows are overwritten by the next
-        // 16-token draft block, so injection overlaps with the target head argmax.
-        std::exception_ptr inject_ep, verify_ep;
-        double inject_ms = 0.0;
-        const float * verify_feats = eng.captured_features();
-        std::thread inject_thread([&]() {
-            const auto tj0 = std::chrono::steady_clock::now();
+    for (size_t pi = 0; pi < nd_phases.size(); ++pi) {
+        const int phase_nd = nd_phases[pi];
+        const size_t phase_start = gen.size();
+        const int phase_pos0 = pos0;
+        const auto phase_t0 = std::chrono::steady_clock::now();
+        const size_t target = sweep ? phase_start + (size_t) steps : (size_t) steps;
+        int rounds = 0, drafted = 0, accepted_total = 0;
+        double ms_draft = 0.0, ms_verify = 0.0, ms_inject = 0.0;
+        double ms_verify_prefill = 0.0, ms_verify_head = 0.0;
+        while (gen.size() < target) {
+            std::vector<int> drafts;
+            const auto td0 = std::chrono::steady_clock::now();
+            draft.draft_greedy(tok, pos0, phase_nd, drafts);
+            ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            const int n_verify = 1 + (int) drafts.size();
+            if (pos0 + n_verify > max_ctx) break;
+            std::vector<int> batch(n_verify);
+            batch[0] = tok;
+            for (int i = 0; i < (int) drafts.size(); ++i) batch[1 + i] = drafts[i];
+            const auto tv0 = std::chrono::steady_clock::now();
+            eng.prefill(batch.data(), n_verify, pos0, false, nullptr);
+            const auto tv1 = std::chrono::steady_clock::now();
+            const int rows = n_verify;
+            std::vector<int> pred_ids(rows);
+            // Pre-inject all verify rows: unaccepted rows are overwritten by the next
+            // 16-token draft block, so injection overlaps with the target head argmax.
+            std::exception_ptr inject_ep, verify_ep;
+            double inject_ms = 0.0;
+            const float * verify_feats = eng.captured_features();
+            std::thread inject_thread([&]() {
+                const auto tj0 = std::chrono::steady_clock::now();
+                try {
+                    draft.inject(verify_feats, n_verify, pos0);
+                } catch (...) {
+                    inject_ep = std::current_exception();
+                }
+                inject_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - tj0).count();
+            });
             try {
-                draft.inject(verify_feats, n_verify, pos0);
+                eng.verify_argmax_last_chunk(rows, pred_ids.data());
             } catch (...) {
-                inject_ep = std::current_exception();
+                verify_ep = std::current_exception();
             }
-            inject_ms = std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - tj0).count();
-        });
-        try {
-            eng.verify_argmax_last_chunk(rows, pred_ids.data());
-        } catch (...) {
-            verify_ep = std::current_exception();
-        }
-        inject_thread.join();
-        if (inject_ep) std::rethrow_exception(inject_ep);
-        if (verify_ep) std::rethrow_exception(verify_ep);
-        const auto tv2 = std::chrono::steady_clock::now();
-        ms_inject += inject_ms;
-        ms_verify_prefill += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
-        ms_verify_head += std::chrono::duration<double, std::milli>(tv2 - tv1).count();
-        ms_verify += std::chrono::duration<double, std::milli>(tv2 - tv0).count();
-        int accepted = 0;
-        bool mismatch = false;
-        int correction = -1;
-        for (int i = 0; i < (int) drafts.size(); ++i) {
-            const int pred = pred_ids[i];
-            if (pred == drafts[i]) {
-                ++accepted;
-            } else {
-                correction = pred;
-                mismatch = true;
-                break;
+            inject_thread.join();
+            if (inject_ep) std::rethrow_exception(inject_ep);
+            if (verify_ep) std::rethrow_exception(verify_ep);
+            const auto tv2 = std::chrono::steady_clock::now();
+            ms_inject += inject_ms;
+            ms_verify_prefill += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+            ms_verify_head += std::chrono::duration<double, std::milli>(tv2 - tv1).count();
+            ms_verify += std::chrono::duration<double, std::milli>(tv2 - tv0).count();
+            int accepted = 0;
+            bool mismatch = false;
+            int correction = -1;
+            for (int i = 0; i < (int) drafts.size(); ++i) {
+                const int pred = pred_ids[i];
+                if (pred == drafts[i]) {
+                    ++accepted;
+                } else {
+                    correction = pred;
+                    mismatch = true;
+                    break;
+                }
             }
+            if (!mismatch) {
+                correction = pred_ids[drafts.size()];
+            }
+            if (std::getenv("MUSE_SPEC_DEBUG")) {
+                std::cerr << "round " << rounds << " pos0=" << pos0 << " anchor=" << tok << " drafts=";
+                for (int z : drafts) std::cerr << z << ",";
+                std::cerr << " accepted=" << accepted << " correction=" << correction << "\n";
+            }
+            for (int i = 0; i < accepted && gen.size() < target; ++i) gen.push_back(drafts[i]);
+            if (gen.size() < target) gen.push_back(correction);
+            ++rounds;
+            drafted += (int) drafts.size();
+            accepted_total += accepted;
+            pos0 += accepted + 1;
+            tok = correction;
         }
-        if (!mismatch) {
-            correction = pred_ids[drafts.size()];
+        const auto t4 = std::chrono::steady_clock::now();
+        const double phase_ms = std::chrono::duration<double, std::milli>(t4 - phase_t0).count();
+        const size_t phase_tokens = gen.size() - phase_start;
+        if (sweep) {
+            std::cout << "specsweep phase=" << pi << " n_draft=" << phase_nd << " pos0_start="
+                      << phase_pos0 << " phase_tokens=" << phase_tokens
+                      << " rounds=" << rounds << " drafted=" << drafted << " accepted=" << accepted_total
+                      << " ms=" << phase_ms << " tps=" << (phase_tokens / (phase_ms * 1e-3))
+                      << " ms_draft=" << ms_draft << " ms_verify=" << ms_verify
+                      << " ms_inject=" << ms_inject
+                      << " ms_verify_prefill=" << ms_verify_prefill
+                      << " ms_verify_head=" << ms_verify_head << "\n";
+        } else {
+            std::cout << "specdecode n_prompt=" << n_prompt << " steps=" << gen.size() << " rounds=" << rounds
+                      << " drafted=" << drafted << " accepted=" << accepted_total
+                      << " ms=" << phase_ms << " tps=" << (gen.size() / (phase_ms * 1e-3))
+                      << " ms_draft=" << ms_draft << " ms_verify=" << ms_verify
+                      << " ms_inject=" << ms_inject
+                      << " ms_verify_prefill=" << ms_verify_prefill
+                      << " ms_verify_head=" << ms_verify_head << "\n";
         }
-        if (std::getenv("MUSE_SPEC_DEBUG")) {
-            std::cerr << "round " << rounds << " pos0=" << pos0 << " anchor=" << tok << " drafts=";
-            for (int z : drafts) std::cerr << z << ",";
-            std::cerr << " accepted=" << accepted << " correction=" << correction << "\n";
-        }
-        for (int i = 0; i < accepted && (int) gen.size() < steps; ++i) gen.push_back(drafts[i]);
-        if ((int) gen.size() < steps) gen.push_back(correction);
-        ++rounds;
-        drafted += (int) drafts.size();
-        accepted_total += accepted;
-        pos0 += accepted + 1;
-        tok = correction;
     }
     const auto t4 = std::chrono::steady_clock::now();
     write_file(out_path, gen.data(), gen.size() * sizeof(int));
     const double ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
-    std::cout << "specdecode n_prompt=" << n_prompt << " steps=" << gen.size() << " rounds=" << rounds
-              << " drafted=" << drafted << " accepted=" << accepted_total
-              << " ms=" << ms << " tps=" << (gen.size() / (ms * 1e-3))
-              << " ms_draft=" << ms_draft << " ms_verify=" << ms_verify
-              << " ms_inject=" << ms_inject
-              << " ms_verify_prefill=" << ms_verify_prefill
-              << " ms_verify_head=" << ms_verify_head << "\n";
+    if (sweep) {
+        std::cout << "specsweep_total n_prompt=" << n_prompt << " steps=" << gen.size()
+                  << " ms=" << ms << " tps=" << (gen.size() / (ms * 1e-3)) << "\n";
+    }
     return 0;
 }
 

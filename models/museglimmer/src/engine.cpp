@@ -112,6 +112,7 @@ struct MuseEngine::Impl {
     bool opt_fused_norm = false, opt_fused_gated = false, opt_fused_swiglu = false, opt_fused_post = false;
     bool opt_fused_chain = false, opt_fused_attnfwht = false;
     bool skip_optional = false;
+    bool weight_cache_ready = false;
     int last_chunk_n = 0;
     int * topk_ids_dev[2] = {nullptr, nullptr};
     float * topk_vals_dev[2] = {nullptr, nullptr};
@@ -352,6 +353,8 @@ struct MuseEngine::Impl {
     void setup_weight_cache() {
         const char * e = std::getenv("MUSE_WEIGHT_CACHE");
         if (e && std::atoi(e) == 0) return;
+        if (weight_cache_ready) return;
+        weight_cache_ready = true;
         const size_t qkvg_bytes = (size_t) (2 * q_dim + 2 * kv_dim) * H * 2;
         const size_t wo_bytes = (size_t) H * q_dim * 2;
         const size_t ffn_bytes = (size_t) 2 * FFN * H * 2;
@@ -418,6 +421,12 @@ struct MuseEngine::Impl {
         const size_t reserve = 128ull * 1024 * 1024;
         int full_layers[2] = {0, 0};
         int parts[2] = {0, 0};
+        int cached_layers[2] = {0, 0};
+        int max_layers[2] = {n_layers, n_layers};
+        if (const char * m = std::getenv("MUSE_WEIGHT_CACHE_MAX")) {
+            const int lim = std::max(0, std::atoi(m));
+            max_layers[0] = max_layers[1] = lim;
+        }
         auto try_alloc = [&](int d, size_t bytes, void ** out) -> bool {
             size_t fb = 0, total = 0;
             cudaSetDevice(d);
@@ -436,6 +445,7 @@ struct MuseEngine::Impl {
         for (int il = 0; il < n_layers; ++il) {
             LayerDev & L = layers[il];
             const int d = L.device;
+            if (cached_layers[d] >= max_layers[d]) continue;
             cudaSetDevice(d);
             bool got[4] = {false, false, false, false};
             // Large first so a partial layer caches the most bytes.
@@ -489,6 +499,7 @@ struct MuseEngine::Impl {
                 }
             }
             if (got[0] && got[1] && got[2] && got[3]) ++full_layers[d];
+            ++cached_layers[d];
         }
         for (int s = 0; s < 2; ++s) {
             cudaSetDevice(s);
@@ -575,25 +586,23 @@ struct MuseEngine::Impl {
         if (!skip_optional) w.glu = alloc_dev<float>(nF, dev);
         w.ffn_down = alloc_dev<float>(nH, dev);
         if (!skip_optional) w.post_ffn = alloc_dev<float>(nH, dev);
-        if (!skip_optional) w.xh = alloc_bytes(std::max(nF, mh * (size_t) H) * 2, dev);
         w.whalf = alloc_bytes((size_t) 2 * FFN * H * 2, dev);
         w.xfold = alloc_bytes(nF * 2, dev);
         w.csfold = alloc_dev<float>(mc, dev);
         if (precise) w.wf32 = alloc_dev<float>((size_t) FFN * H, dev);
-        if (!skip_optional || dev == 1) {
-            w.sinv = alloc_dev<float>(std::max(mc * (size_t) (FFN / 256), mh * (size_t) (H / 256)), dev);
-            w.xs16 = alloc_dev<float>(std::max(mc * (size_t) (FFN / 16), mh * (size_t) (H / 16)), dev);
-        }
+        w.xh = alloc_bytes(std::max(nF, mh * (size_t) H) * 2, dev);
+        w.sinv = alloc_dev<float>(std::max(mc * (size_t) (FFN / 256), mh * (size_t) (H / 256)), dev);
+        w.xs16 = alloc_dev<float>(std::max(mc * (size_t) (FFN / 16), mh * (size_t) (H / 16)), dev);
         if (dev == 0) w.ids = alloc_dev<int>(mc, dev);
         if (!cap_layers.empty()) {
             w.cap = alloc_dev<float>((size_t) mc * cap_layers.size() * H, dev);
         }
-        if (decode_mode && dev == 0) {
+        if (dev == 0) {
             w.head_in = alloc_dev<float>(mh * H, dev);
             if (opt.need_all_logits) w.logits_all = alloc_dev<float>(mh * n_vocab, dev);
         }
         if (with_head) {
-            if (decode_mode) w.head_in = alloc_dev<float>(mh * H, dev);
+            w.head_in = alloc_dev<float>(mh * H, dev);
             w.last = alloc_dev<float>(H, dev);
             w.logits = alloc_dev<float>(n_vocab, dev);
             if (opt.need_all_logits) w.logits_all = alloc_dev<float>(mh * n_vocab, dev);
@@ -652,7 +661,10 @@ struct MuseEngine::Impl {
         const int64_t nF = (int64_t) n * FFN;
         const float post_eps = 1e-8f;
         const float attn_scale = 1.0f / sqrtf((float) head_dim);
-        const bool use_fold = fold_mode;
+        // Use the fold prefill path for prompt chunks even in decode mode. The
+        // target verify batches are at most n_draft+1 (16), so they keep the
+        // decode-mode path; prompt chunks use fold and dequantize on demand.
+        const bool use_fold = fold_mode || (decode_mode && n >= 64);
         const bool gemv_n1 = decode_mode && n == 1;
         const bool ffn_combined = decode_mode && !precise && !use_fold && !gemv_n1;
         const bool fused_norm = opt_fused_norm;
@@ -1426,6 +1438,276 @@ struct MuseEngine::Impl {
         if (ep1) std::rethrow_exception(ep1);
         if (compute_logits && logits_host) final_logits(last_n, logits_host);
     }
+
+    size_t swa_state_bytes() const {
+        size_t total = 0;
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t bytes = (size_t) L.kv.capacity * L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            total += 2ull * bytes;
+        }
+        return total;
+    }
+
+    size_t full_kv_row_bytes() const {
+        size_t total = 0;
+        for (const auto & L : layers) {
+            if (L.is_swa) continue;
+            total += 2ull * L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+        }
+        return total;
+    }
+
+    size_t full_kv_state_bytes(int seq_len) const {
+        if (seq_len <= 0) return 0;
+        return (size_t) seq_len * full_kv_row_bytes();
+    }
+
+    void save_full_kv_rows(void * host, int host_rows, int gpu_start, int dst_row, int row_count) const {
+        if (!host) throw std::runtime_error("save_full_kv_rows: null buffer");
+        if (host_rows <= 0 || gpu_start < 0 || dst_row < 0 || row_count < 0 ||
+            dst_row + row_count > host_rows) {
+            throw std::runtime_error("save_full_kv_rows: bad range");
+        }
+        uint8_t * p = (uint8_t *) host;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "save full kv get device");
+        for (const auto & L : layers) {
+            if (L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            const size_t seg = (size_t) host_rows * stride;
+            const size_t goff = (size_t) gpu_start * stride;
+            const size_t hoff = (size_t) dst_row * stride;
+            const size_t bytes = (size_t) row_count * stride;
+            if (bytes > 0) {
+                if (gpu_start + row_count > L.kv.capacity) {
+                    throw std::runtime_error("save_full_kv_rows: GPU range overflow");
+                }
+                cudaSetDevice(L.device);
+                ck(cudaMemcpy(p + hoff, L.kv.k + goff, bytes, cudaMemcpyDeviceToHost), "save full K");
+                ck(cudaMemcpy(p + seg + hoff, L.kv.v + goff, bytes, cudaMemcpyDeviceToHost), "save full V");
+            }
+            p += 2ull * seg;
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaDeviceSynchronize(), "save full kv sync");
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    void restore_full_kv_rows(const void * host, int host_rows, int gpu_start, int src_row, int row_count) {
+        if (!host) throw std::runtime_error("restore_full_kv_rows: null buffer");
+        if (host_rows <= 0 || gpu_start < 0 || src_row < 0 || row_count < 0 ||
+            src_row + row_count > host_rows) {
+            throw std::runtime_error("restore_full_kv_rows: bad range");
+        }
+        const uint8_t * p = (const uint8_t *) host;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "restore full kv get device");
+        for (const auto & L : layers) {
+            if (L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            const size_t seg = (size_t) host_rows * stride;
+            const size_t goff = (size_t) gpu_start * stride;
+            const size_t hoff = (size_t) src_row * stride;
+            const size_t bytes = (size_t) row_count * stride;
+            if (bytes > 0) {
+                if (gpu_start + row_count > L.kv.capacity) {
+                    throw std::runtime_error("restore_full_kv_rows: GPU range overflow");
+                }
+                cudaSetDevice(L.device);
+                ck(cudaMemcpy(L.kv.k + goff, p + hoff, bytes, cudaMemcpyHostToDevice), "restore full K");
+                ck(cudaMemcpy(L.kv.v + goff, p + seg + hoff, bytes, cudaMemcpyHostToDevice), "restore full V");
+            }
+            p += 2ull * seg;
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaDeviceSynchronize(), "restore full kv sync");
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    void copy_full_kv_host_rows(const void * src, int src_rows, void * dst, int dst_rows,
+                                int dst_row, int row_count) const {
+        if (!src || !dst) throw std::runtime_error("copy_full_kv_host_rows: null buffer");
+        if (src_rows <= 0 || dst_rows <= 0 || dst_row < 0 || row_count < 0 ||
+            row_count > src_rows || dst_row + row_count > dst_rows) {
+            throw std::runtime_error("copy_full_kv_host_rows: bad range");
+        }
+        const uint8_t * s = (const uint8_t *) src;
+        uint8_t * d = (uint8_t *) dst;
+        for (const auto & L : layers) {
+            if (L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            const size_t sseg = (size_t) src_rows * stride;
+            const size_t dseg = (size_t) dst_rows * stride;
+            const size_t bytes = (size_t) row_count * stride;
+            if (bytes > 0) {
+                std::memmove(d + (size_t) dst_row * stride, s, bytes);
+                std::memmove(d + dseg + (size_t) dst_row * stride, s + sseg, bytes);
+            }
+            s += 2ull * sseg;
+            d += 2ull * dseg;
+        }
+    }
+
+    int swa_capacity() const {
+        for (const auto & L : layers) {
+            if (L.is_swa) return L.kv.capacity;
+        }
+        return 0;
+    }
+
+    size_t swa_rows_bytes(int rows) const {
+        if (rows <= 0) return 0;
+        size_t total = 0;
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            total += 2ull * (size_t) rows * stride;
+        }
+        return total;
+    }
+
+    void save_swa_state(void * host) const {
+        if (!host) throw std::runtime_error("save_swa_state: null buffer");
+        uint8_t * p = (uint8_t *) host;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "save swa get device");
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t bytes = (size_t) L.kv.capacity * L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            cudaSetDevice(L.device);
+            ck(cudaMemcpy(p, L.kv.k, bytes, cudaMemcpyDeviceToHost), "save swa K");
+            p += bytes;
+            ck(cudaMemcpy(p, L.kv.v, bytes, cudaMemcpyDeviceToHost), "save swa V");
+            p += bytes;
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaDeviceSynchronize(), "save swa sync");
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    void restore_swa_state(const void * host) {
+        if (!host) throw std::runtime_error("restore_swa_state: null buffer");
+        const uint8_t * p = (const uint8_t *) host;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "restore swa get device");
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t bytes = (size_t) L.kv.capacity * L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            cudaSetDevice(L.device);
+            ck(cudaMemcpy(L.kv.k, p, bytes, cudaMemcpyHostToDevice), "restore swa K");
+            p += bytes;
+            ck(cudaMemcpy(L.kv.v, p, bytes, cudaMemcpyHostToDevice), "restore swa V");
+            p += bytes;
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaDeviceSynchronize(), "restore swa sync");
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    void save_swa_rows(void * host, int slot_start, int rows) const {
+        if (!host || rows <= 0 || slot_start < 0) {
+            throw std::runtime_error("save_swa_rows: bad range");
+        }
+        uint8_t * p = (uint8_t *) host;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "save swa rows get device");
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            if (slot_start + rows > L.kv.capacity) {
+                throw std::runtime_error("save_swa_rows: slot range overflow");
+            }
+            const size_t seg = (size_t) rows * stride;
+            const size_t off = (size_t) slot_start * stride;
+            cudaSetDevice(L.device);
+            ck(cudaMemcpy(p, L.kv.k + off, seg, cudaMemcpyDeviceToHost), "save swa rows K");
+            ck(cudaMemcpy(p + seg, L.kv.v + off, seg, cudaMemcpyDeviceToHost), "save swa rows V");
+            p += 2ull * seg;
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaDeviceSynchronize(), "save swa rows sync");
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    void restore_swa_rows(const void * host, int slot_start, int rows) {
+        if (!host || rows <= 0 || slot_start < 0) {
+            throw std::runtime_error("restore_swa_rows: bad range");
+        }
+        const uint8_t * p = (const uint8_t *) host;
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "restore swa rows get device");
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            if (slot_start + rows > L.kv.capacity) {
+                throw std::runtime_error("restore_swa_rows: slot range overflow");
+            }
+            const size_t seg = (size_t) rows * stride;
+            const size_t off = (size_t) slot_start * stride;
+            cudaSetDevice(L.device);
+            ck(cudaMemcpy(L.kv.k + off, p, seg, cudaMemcpyHostToDevice), "restore swa rows K");
+            ck(cudaMemcpy(L.kv.v + off, p + seg, seg, cudaMemcpyHostToDevice), "restore swa rows V");
+            p += 2ull * seg;
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaDeviceSynchronize(), "restore swa rows sync");
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    void restore_swa_blocks(const void * const * hosts, const int * starts,
+                            const int * rows, int nblocks) {
+        if (nblocks <= 0) return;
+        if (!hosts || !starts || !rows) throw std::runtime_error("restore_swa_blocks: null arg");
+        std::vector<size_t> offs((size_t) nblocks, 0);
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "restore swa blocks get device");
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            cudaSetDevice(L.device);
+            for (int b = 0; b < nblocks; ++b) {
+                if (rows[b] <= 0 || starts[b] < 0 || starts[b] + rows[b] > L.kv.capacity) {
+                    throw std::runtime_error("restore_swa_blocks: slot range overflow");
+                }
+                const size_t seg = (size_t) rows[b] * stride;
+                const size_t off = (size_t) starts[b] * stride;
+                const uint8_t * hp = (const uint8_t *) hosts[b] + offs[(size_t) b];
+                ck(cudaMemcpy(L.kv.k + off, hp, seg, cudaMemcpyHostToDevice), "restore swa blocks K");
+                ck(cudaMemcpy(L.kv.v + off, hp + seg, seg, cudaMemcpyHostToDevice), "restore swa blocks V");
+                offs[(size_t) b] += 2ull * seg;
+            }
+        }
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            ck(cudaDeviceSynchronize(), "restore swa blocks sync");
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    int capture_feature_stride() const {
+        return (int) (cap_layers.size() * (size_t) H);
+    }
+
+    void setup_decode_weight_cache() {
+        if (!decode_mode || weight_cache_ready) return;
+        if (const char * e = std::getenv("MUSE_DECODE_WEIGHT_CACHE")) {
+            if (std::atoi(e) == 0) return;
+        }
+        setup_weight_cache();
+    }
 };
 
 MuseEngine::MuseEngine(const std::string & model_path, const MuseEngineOptions & opt)
@@ -1448,7 +1730,36 @@ int MuseEngine::capture_layers_count() const { return (int) impl_->cap_layers.si
 const float * MuseEngine::captured_hidden() const { return impl_->hidden_host.data(); }
 int MuseEngine::captured_hidden_rows() const { return impl_->hidden_rows; }
 void MuseEngine::preload_head_split() { impl_->ensure_head_split(); }
+void MuseEngine::setup_decode_weight_cache() { impl_->setup_decode_weight_cache(); }
 void MuseEngine::set_capture_enabled(bool enabled) { impl_->capture_enabled = enabled; }
+size_t MuseEngine::swa_state_bytes() const { return impl_->swa_state_bytes(); }
+int MuseEngine::swa_capacity() const { return impl_->swa_capacity(); }
+size_t MuseEngine::swa_rows_bytes(int rows) const { return impl_->swa_rows_bytes(rows); }
+void MuseEngine::save_swa_state(void * host) const { impl_->save_swa_state(host); }
+void MuseEngine::restore_swa_state(const void * host) { impl_->restore_swa_state(host); }
+void MuseEngine::save_swa_rows(void * host, int slot_start, int rows) const {
+    impl_->save_swa_rows(host, slot_start, rows);
+}
+void MuseEngine::restore_swa_rows(const void * host, int slot_start, int rows) {
+    impl_->restore_swa_rows(host, slot_start, rows);
+}
+void MuseEngine::restore_swa_blocks(const void * const * hosts, const int * starts,
+                                    const int * rows, int nblocks) {
+    impl_->restore_swa_blocks(hosts, starts, rows, nblocks);
+}
+size_t MuseEngine::full_kv_row_bytes() const { return impl_->full_kv_row_bytes(); }
+size_t MuseEngine::full_kv_state_bytes(int rows) const { return impl_->full_kv_state_bytes(rows); }
+void MuseEngine::save_full_kv_rows(void * host, int host_rows, int gpu_start, int dst_row, int row_count) const {
+    impl_->save_full_kv_rows(host, host_rows, gpu_start, dst_row, row_count);
+}
+void MuseEngine::restore_full_kv_rows(const void * host, int host_rows, int gpu_start, int src_row, int row_count) {
+    impl_->restore_full_kv_rows(host, host_rows, gpu_start, src_row, row_count);
+}
+void MuseEngine::copy_full_kv_host_rows(const void * src, int src_rows, void * dst, int dst_rows,
+                                        int dst_row, int row_count) const {
+    impl_->copy_full_kv_host_rows(src, src_rows, dst, dst_rows, dst_row, row_count);
+}
+int MuseEngine::capture_feature_stride() const { return impl_->capture_feature_stride(); }
 void MuseEngine::embedding_rows_into(const int * ids, int n, float * out_dev) {
     impl_->embedding_rows_into(ids, n, out_dev);
 }

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -203,6 +204,120 @@ int attn_selftest() {
             cudaFree(c.v);
         }
         cudaFree(dQ2); cudaFree(dK2); cudaFree(dV2); cudaFree(dOut2);
+    }
+
+    // GQA16 full attention with split-KV forced on (small context via env).
+    {
+        const int P3 = 6, N3 = 5, nq3 = 32, nkv3 = 2, T3 = P3 + N3;
+        const int window3 = 2048;
+        const std::vector<float> Q3 = rnd((size_t) N3 * nq3 * 128, 301);
+        const std::vector<float> K3 = rnd((size_t) T3 * nkv3 * 128, 302);
+        const std::vector<float> V3 = rnd((size_t) T3 * nkv3 * 128, 303);
+        const std::vector<float> Kq3 = quant_dequant(K3, T3, nkv3);
+        const std::vector<float> Vq3 = quant_dequant(V3, T3, nkv3);
+
+        float * dQ3 = nullptr, * dK3 = nullptr, * dV3 = nullptr, * dOut3 = nullptr;
+        ck(cudaMalloc(&dQ3, Q3.size() * sizeof(float)), "malloc Q3");
+        ck(cudaMalloc(&dK3, K3.size() * sizeof(float)), "malloc K3");
+        ck(cudaMalloc(&dV3, V3.size() * sizeof(float)), "malloc V3");
+        ck(cudaMalloc(&dOut3, (size_t) N3 * nq3 * 128 * sizeof(float)), "malloc out3");
+        ck(cudaMemcpy(dQ3, Q3.data(), Q3.size() * sizeof(float), cudaMemcpyHostToDevice), "copy Q3");
+        ck(cudaMemcpy(dK3, K3.data(), K3.size() * sizeof(float), cudaMemcpyHostToDevice), "copy K3");
+        ck(cudaMemcpy(dV3, V3.data(), V3.size() * sizeof(float), cudaMemcpyHostToDevice), "copy V3");
+        KVCacheView c;
+        c.n_kv_heads = nkv3;
+        c.head_dim = 128;
+        c.is_swa = false;
+        c.capacity = T3;
+        const size_t bytes = (size_t) c.capacity * nkv3 * 4 * 34;
+        ck(cudaMalloc((void **) &c.k, bytes), "malloc K cache3");
+        ck(cudaMalloc((void **) &c.v, bytes), "malloc V cache3");
+        ck(cudaMemset(c.k, 0, bytes), "zero K cache3");
+        ck(cudaMemset(c.v, 0, bytes), "zero V cache3");
+        kv_cache_store(c, dK3, dV3, P3, 0);
+        kv_cache_store(c, dK3 + (size_t) P3 * nkv3 * 128, dV3 + (size_t) P3 * nkv3 * 128, N3, P3);
+
+        std::vector<float> got_off((size_t) N3 * nq3 * 128), got_on((size_t) N3 * nq3 * 128);
+        setenv("MUSE_ATTN_SPLIT_MIN_CTX", "0", 1);
+        setenv("MUSE_ATTN_SPLIT", "0", 1);
+        attention_prefill(dQ3, c, dOut3, N3, nq3, P3, window3, scale);
+        ck(cudaDeviceSynchronize(), "attention split off sync");
+        ck(cudaMemcpy(got_off.data(), dOut3, got_off.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy out off");
+        setenv("MUSE_ATTN_SPLIT", "1", 1);
+        attention_prefill(dQ3, c, dOut3, N3, nq3, P3, window3, scale);
+        ck(cudaDeviceSynchronize(), "attention split on sync");
+        ck(cudaMemcpy(got_on.data(), dOut3, got_on.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy out on");
+        unsetenv("MUSE_ATTN_SPLIT");
+        unsetenv("MUSE_ATTN_SPLIT_MIN_CTX");
+        const auto ref3 = attn_ref(Q3, Kq3, Vq3, P3, N3, nq3, nkv3, window3, false, scale);
+        const float err_on = max_diff(got_on, ref3);
+        const float err_off = max_diff(got_off, ref3);
+        const float diff = max_diff(got_on, got_off);
+        const bool ok = err_on <= 2e-3f && diff <= 2e-3f;
+        printf("attention_split_g16 ref_err=%.6g off_err=%.6g split_diff=%.6g tol=2e-3 %s\n",
+               err_on, err_off, diff, ok ? "OK" : "FAIL");
+        if (!ok) fail++;
+        cudaFree(c.k); cudaFree(c.v);
+        cudaFree(dQ3); cudaFree(dK3); cudaFree(dV3); cudaFree(dOut3);
+    }
+
+    // GQA16 SWA with split-KV forced on, lower masking, and ring wrap.
+    {
+        const int P3 = 6, N3 = 5, nq3 = 32, nkv3 = 2, T3 = P3 + N3;
+        const int window3 = 4;
+        const std::vector<float> Q3 = rnd((size_t) N3 * nq3 * 128, 401);
+        const std::vector<float> K3 = rnd((size_t) T3 * nkv3 * 128, 402);
+        const std::vector<float> V3 = rnd((size_t) T3 * nkv3 * 128, 403);
+        const std::vector<float> Kq3 = quant_dequant(K3, T3, nkv3);
+        const std::vector<float> Vq3 = quant_dequant(V3, T3, nkv3);
+
+        float * dQ3 = nullptr, * dK3 = nullptr, * dV3 = nullptr, * dOut3 = nullptr;
+        ck(cudaMalloc(&dQ3, Q3.size() * sizeof(float)), "malloc Q3s");
+        ck(cudaMalloc(&dK3, K3.size() * sizeof(float)), "malloc K3s");
+        ck(cudaMalloc(&dV3, V3.size() * sizeof(float)), "malloc V3s");
+        ck(cudaMalloc(&dOut3, (size_t) N3 * nq3 * 128 * sizeof(float)), "malloc out3s");
+        ck(cudaMemcpy(dQ3, Q3.data(), Q3.size() * sizeof(float), cudaMemcpyHostToDevice), "copy Q3s");
+        ck(cudaMemcpy(dK3, K3.data(), K3.size() * sizeof(float), cudaMemcpyHostToDevice), "copy K3s");
+        ck(cudaMemcpy(dV3, V3.data(), V3.size() * sizeof(float), cudaMemcpyHostToDevice), "copy V3s");
+        KVCacheView c;
+        c.n_kv_heads = nkv3;
+        c.head_dim = 128;
+        c.is_swa = true;
+        c.capacity = window3 + N3;
+        const size_t bytes = (size_t) c.capacity * nkv3 * 4 * 34;
+        ck(cudaMalloc((void **) &c.k, bytes), "malloc K cache3s");
+        ck(cudaMalloc((void **) &c.v, bytes), "malloc V cache3s");
+        ck(cudaMemset(c.k, 0, bytes), "zero K cache3s");
+        ck(cudaMemset(c.v, 0, bytes), "zero V cache3s");
+        kv_cache_store(c, dK3, dV3, P3, 0);
+        kv_cache_store(c, dK3 + (size_t) P3 * nkv3 * 128, dV3 + (size_t) P3 * nkv3 * 128, N3, P3);
+
+        std::vector<float> got_off((size_t) N3 * nq3 * 128), got_on((size_t) N3 * nq3 * 128);
+        setenv("MUSE_ATTN_SPLIT_MIN_CTX", "0", 1);
+        setenv("MUSE_ATTN_SWA_SPLIT_MIN_CTX", "0", 1);
+        setenv("MUSE_ATTN_SPLIT", "0", 1);
+        attention_prefill(dQ3, c, dOut3, N3, nq3, P3, window3, scale);
+        ck(cudaDeviceSynchronize(), "attention split swa off sync");
+        ck(cudaMemcpy(got_off.data(), dOut3, got_off.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "copy out swa off");
+        setenv("MUSE_ATTN_SPLIT", "1", 1);
+        attention_prefill(dQ3, c, dOut3, N3, nq3, P3, window3, scale);
+        ck(cudaDeviceSynchronize(), "attention split swa on sync");
+        ck(cudaMemcpy(got_on.data(), dOut3, got_on.size() * sizeof(float), cudaMemcpyDeviceToHost),
+           "copy out swa on");
+        unsetenv("MUSE_ATTN_SPLIT");
+        unsetenv("MUSE_ATTN_SPLIT_MIN_CTX");
+        unsetenv("MUSE_ATTN_SWA_SPLIT_MIN_CTX");
+        const auto ref3 = attn_ref(Q3, Kq3, Vq3, P3, N3, nq3, nkv3, window3, true, scale);
+        const float err_on = max_diff(got_on, ref3);
+        const float err_off = max_diff(got_off, ref3);
+        const float diff = max_diff(got_on, got_off);
+        const bool ok = err_on <= 2e-3f && diff <= 2e-3f;
+        printf("attention_split_g16_swa ref_err=%.6g off_err=%.6g split_diff=%.6g tol=2e-3 %s\n",
+               err_on, err_off, diff, ok ? "OK" : "FAIL");
+        if (!ok) fail++;
+        cudaFree(c.k); cudaFree(c.v);
+        cudaFree(dQ3); cudaFree(dK3); cudaFree(dV3); cudaFree(dOut3);
     }
 
     printf("attn_selftest: %s\n", fail == 0 ? "PASS" : "FAIL");

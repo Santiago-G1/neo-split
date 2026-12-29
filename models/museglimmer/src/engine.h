@@ -51,9 +51,35 @@ public:
     int captured_hidden_rows() const;
     // Eagerly load the output head split shards (decode warm-up, outside timed generation).
     void preload_head_split();
+    // Optional half-weight cache for prompt chunks in decode mode. Call after the
+    // drafter and output head are loaded so the VRAM budget sees their footprint.
+    void setup_decode_weight_cache();
     // Enable/disable target feature capture for subsequent prefill calls. Used by the
     // server to prefill long prompt prefixes without allocating the full capture buffer.
     void set_capture_enabled(bool enabled);
+
+    // Prefix cache support: save/restore the sliding-window KV rings while leaving the
+    // full-attention KV slots in place. A request that extends the previous prompt can
+    // prefill only its suffix.
+    size_t swa_state_bytes() const;
+    int swa_capacity() const;
+    size_t swa_rows_bytes(int rows) const;
+    void save_swa_state(void * host) const;
+    void restore_swa_state(const void * host);
+    void save_swa_rows(void * host, int slot_start, int rows) const;
+    void restore_swa_rows(const void * host, int slot_start, int rows);
+    void restore_swa_blocks(const void * const * hosts, const int * starts,
+                            const int * rows, int nblocks);
+    // Full-attention KV rows: checkpoint parking copies only the rows that leave
+    // the shared GPU prefix, so aborted branches stay recoverable.
+    size_t full_kv_row_bytes() const;
+    size_t full_kv_state_bytes(int rows) const;
+    void save_full_kv_rows(void * host, int host_rows, int gpu_start, int dst_row, int row_count) const;
+    void restore_full_kv_rows(const void * host, int host_rows, int gpu_start, int src_row, int row_count);
+    void copy_full_kv_host_rows(const void * src, int src_rows, void * dst, int dst_rows,
+                                int dst_row, int row_count) const;
+    // Floats per captured token: capture_layers_count() * hidden size.
+    int capture_feature_stride() const;
 
 private:
     struct Impl;

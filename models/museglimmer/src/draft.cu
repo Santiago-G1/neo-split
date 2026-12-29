@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <chrono>
 #include <iostream>
+#include <stdexcept>
 #include <cstdio>
 #include <queue>
 #include <stdexcept>
@@ -108,6 +109,7 @@ struct DFlashDraft::Impl {
     KVCacheView views[8];
     uint8_t * kcache[8] = {}, * vcache[8] = {};
     int capacity = 0;
+    size_t kv_bytes = 0;
 
     // Work buffers (GPU0)
     float * feat = nullptr;
@@ -210,7 +212,7 @@ struct DFlashDraft::Impl {
         }
 
         capacity = window + std::max(draft_chunk, block_size);
-        const size_t kv_bytes = (size_t) capacity * n_kv * 4 * 34;
+        kv_bytes = (size_t) capacity * n_kv * 4 * 34;
         for (int i = 0; i < n_layer; ++i) {
             ck(cudaMalloc(&kcache[i], kv_bytes), "draft kcache");
             ck(cudaMalloc(&vcache[i], kv_bytes), "draft vcache");
@@ -363,6 +365,96 @@ struct DFlashDraft::Impl {
         ck(cudaDeviceSynchronize(), "draft inject sync");
     }
 
+    size_t state_bytes() const { return (size_t) n_layer * (size_t) 2 * kv_bytes; }
+
+    int state_capacity() const { return capacity; }
+
+    size_t rows_bytes(int rows) const {
+        if (rows <= 0) return 0;
+        return (size_t) n_layer * (size_t) 2 * (size_t) rows * n_kv * 4 * 34;
+    }
+
+    void save_rows(uint8_t * host, int slot_start, int rows) const {
+        if (!host || rows <= 0 || slot_start < 0 || slot_start + rows > capacity) {
+            throw std::runtime_error("draft: bad save_rows range");
+        }
+        cudaSetDevice(0);
+        const size_t stride = (size_t) n_kv * 4 * 34;
+        const size_t seg = (size_t) rows * stride;
+        const size_t off = (size_t) slot_start * stride;
+        uint8_t * p = host;
+        for (int i = 0; i < n_layer; ++i) {
+            ck(cudaMemcpy(p, kcache[i] + off, seg, cudaMemcpyDeviceToHost), "draft save rows k");
+            ck(cudaMemcpy(p + seg, vcache[i] + off, seg, cudaMemcpyDeviceToHost), "draft save rows v");
+            p += 2ull * seg;
+        }
+        ck(cudaDeviceSynchronize(), "draft save rows sync");
+    }
+
+    void restore_rows(const uint8_t * host, int slot_start, int rows) {
+        if (!host || rows <= 0 || slot_start < 0 || slot_start + rows > capacity) {
+            throw std::runtime_error("draft: bad restore_rows range");
+        }
+        cudaSetDevice(0);
+        const size_t stride = (size_t) n_kv * 4 * 34;
+        const size_t seg = (size_t) rows * stride;
+        const size_t off = (size_t) slot_start * stride;
+        const uint8_t * p = host;
+        for (int i = 0; i < n_layer; ++i) {
+            ck(cudaMemcpy(kcache[i] + off, p, seg, cudaMemcpyHostToDevice), "draft restore rows k");
+            ck(cudaMemcpy(vcache[i] + off, p + seg, seg, cudaMemcpyHostToDevice), "draft restore rows v");
+            p += 2ull * seg;
+        }
+        ck(cudaDeviceSynchronize(), "draft restore rows sync");
+    }
+
+    void restore_blocks(const uint8_t * const * hosts, const int * starts,
+                        const int * rows, int nblocks) {
+        if (nblocks <= 0) return;
+        if (!hosts || !starts || !rows) throw std::runtime_error("draft: restore_blocks null arg");
+        cudaSetDevice(0);
+        const size_t stride = (size_t) n_kv * 4 * 34;
+        std::vector<size_t> offs((size_t) nblocks, 0);
+        for (int i = 0; i < n_layer; ++i) {
+            for (int b = 0; b < nblocks; ++b) {
+                if (rows[b] <= 0 || starts[b] < 0 || starts[b] + rows[b] > capacity) {
+                    throw std::runtime_error("draft: restore_blocks range overflow");
+                }
+                const size_t seg = (size_t) rows[b] * stride;
+                const size_t off = (size_t) starts[b] * stride;
+                const uint8_t * hp = hosts[b] + offs[(size_t) b];
+                ck(cudaMemcpy(kcache[i] + off, hp, seg, cudaMemcpyHostToDevice), "draft restore blocks k");
+                ck(cudaMemcpy(vcache[i] + off, hp + seg, seg, cudaMemcpyHostToDevice), "draft restore blocks v");
+                offs[(size_t) b] += 2ull * seg;
+            }
+        }
+        ck(cudaDeviceSynchronize(), "draft restore blocks sync");
+    }
+
+    void save_state(uint8_t * host) const {
+        cudaSetDevice(0);
+        size_t off = 0;
+        for (int i = 0; i < n_layer; ++i) {
+            ck(cudaMemcpy(host + off, kcache[i], kv_bytes, cudaMemcpyDeviceToHost), "draft save k");
+            off += kv_bytes;
+            ck(cudaMemcpy(host + off, vcache[i], kv_bytes, cudaMemcpyDeviceToHost), "draft save v");
+            off += kv_bytes;
+        }
+        ck(cudaDeviceSynchronize(), "draft save kv sync");
+    }
+
+    void restore_state(const uint8_t * host) {
+        cudaSetDevice(0);
+        size_t off = 0;
+        for (int i = 0; i < n_layer; ++i) {
+            ck(cudaMemcpy(kcache[i], host + off, kv_bytes, cudaMemcpyHostToDevice), "draft restore k");
+            off += kv_bytes;
+            ck(cudaMemcpy(vcache[i], host + off, kv_bytes, cudaMemcpyHostToDevice), "draft restore v");
+            off += kv_bytes;
+        }
+        ck(cudaDeviceSynchronize(), "draft restore kv sync");
+    }
+
     void draft_forward(const int * ids, int tokens, int pos0) {
         cudaSetDevice(0);
         const bool prof = std::getenv("MUSE_DRAFT_PROFILE") != nullptr;
@@ -494,6 +586,29 @@ DFlashDraft::DFlashDraft(const std::string & model_path, MuseEngine & target, in
 DFlashDraft::~DFlashDraft() = default;
 
 int DFlashDraft::block_size() const { return impl_->block_size; }
+
+size_t DFlashDraft::kv_state_bytes() const { return impl_->state_bytes(); }
+
+int DFlashDraft::kv_capacity() const { return impl_->state_capacity(); }
+
+size_t DFlashDraft::kv_rows_bytes(int rows) const { return impl_->rows_bytes(rows); }
+
+void DFlashDraft::save_kv_state(uint8_t * host) const { impl_->save_state(host); }
+
+void DFlashDraft::restore_kv_state(const uint8_t * host) { impl_->restore_state(host); }
+
+void DFlashDraft::save_kv_rows(uint8_t * host, int slot_start, int rows) const {
+    impl_->save_rows(host, slot_start, rows);
+}
+
+void DFlashDraft::restore_kv_rows(const uint8_t * host, int slot_start, int rows) {
+    impl_->restore_rows(host, slot_start, rows);
+}
+
+void DFlashDraft::restore_kv_blocks(const uint8_t * const * hosts, const int * starts,
+                                    const int * rows, int nblocks) {
+    impl_->restore_blocks(hosts, starts, rows, nblocks);
+}
 
 void DFlashDraft::inject(const float * features_host, int n_tokens, int start_pos) {
     if (n_tokens <= 0) return;
