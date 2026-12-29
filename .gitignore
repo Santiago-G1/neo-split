@@ -5,6 +5,7 @@ __pycache__/
 bench/charts/out/
 .neo/
 neo.conf
-models/
+models/*
+!models/museglimmer/
 *.bak-*
 engine/tests/test_deq_gpu
