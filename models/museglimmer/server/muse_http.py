@@ -620,6 +620,7 @@ class ServerState:
         self.engine = EngineClient(args.binary, args.model, args.drafter,
                                    args.max_ctx, args.max_chunk, args.n_draft)
         self.lock = threading.Lock()
+        self.snap_cache: dict[str, list[int]] = {}
         self.model_id = args.model_id
         self.created = int(time.time())
         self.start()
@@ -771,7 +772,12 @@ class Handler(BaseHTTPRequestHandler):
                     messages[:1], tools, tool_choice=req.get("tool_choice"),
                     response_format=req.get("response_format"),
                     reasoning_effort=effort, add_generation_prompt=False)
-                cand = self.state.tokenizer.tokenize(sys_text)
+                cand = self.state.snap_cache.get(sys_text)
+                if cand is None:
+                    cand = self.state.tokenizer.tokenize(sys_text)
+                    if len(self.state.snap_cache) >= 8:
+                        self.state.snap_cache.pop(next(iter(self.state.snap_cache)))
+                    self.state.snap_cache[sys_text] = cand
                 if 256 <= len(cand) < len(prompt_ids) and prompt_ids[:len(cand)] == cand:
                     snap_ids = cand
             except Exception:

@@ -239,6 +239,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
     uint64_t checkpoint_clock = 0;
     uint64_t chain_clock = 0;
     uint64_t checkpoint_id_clock = 0;
+    int last_snap = -1;
     auto state_pool = std::make_shared<StateBlockPool>();
     if (prefix_cache_enabled) {
         const int pre = std::min(max_checkpoints, 32);
@@ -457,10 +458,16 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 eng.wait_state_saves();
                 draft.wait_kv_saves();
                 int hit = -1;
-                for (int i = 0; i < (int) checkpoints.size(); ++i) {
-                    if (checkpoints[i].prompt == sids) { hit = i; break; }
+                if (last_snap >= 0 && last_snap < (int) checkpoints.size() &&
+                    checkpoints[last_snap].prompt == sids) {
+                    hit = last_snap;
+                } else {
+                    for (int i = 0; i < (int) checkpoints.size(); ++i) {
+                        if (checkpoints[i].prompt == sids) { hit = i; break; }
+                    }
                 }
                 if (hit >= 0) {
+                    last_snap = hit;
                     checkpoints[hit].last_used = ++checkpoint_clock;
                     if (prefix_debug) {
                         std::fprintf(stderr, "prefix_cache: snap n=%d hit=1\n", n);
@@ -472,6 +479,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 // from a clean checkpoint set and warm the prefix once.
                 for (auto & cp : checkpoints) recycle_checkpoint(cp);
                 checkpoints.clear();
+                last_snap = -1;
                 const int tail = std::min(n, kPromptTail);
                 const int tail_start = n - tail;
                 if (tail_start > 0) {
@@ -498,6 +506,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 build_state_blocks(cp, -1, 0, n);
                 assign_hot_slot(cp, -1);
                 checkpoints.push_back(std::move(cp));
+                last_snap = (int) checkpoints.size() - 1;
                 if (prefix_debug) {
                     std::fprintf(stderr, "prefix_cache: snap n=%d hit=0\n", n);
                 }
