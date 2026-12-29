@@ -186,7 +186,9 @@ class RouterTests(unittest.TestCase):
         self.assertIn("qwen4", cfg.registry.models)
         self.assertIn("museglimmer", cfg.registry.models)
         self.assertEqual(cfg.registry.resolve("Muse-Glimmer-1.5-30B").id, "museglimmer")
+        self.assertEqual(cfg.registry.resolve("local/Muse-Glimmer-1.5-30B").id, "museglimmer")
         self.assertEqual(cfg.registry.resolve("local/Qwen4-35B-A3B-Uncensored-IQ4_XS").id, "qwen4")
+        self.assertEqual(cfg.registry.resolve("Qwen4-35B-A3B-UD-IQ4_XS").id, "qwen4")
 
     def test_models_health_and_routing(self):
         port = self.start_router(build_config(self.q.port, self.m.port))
