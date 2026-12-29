@@ -177,6 +177,13 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         if (v > 64) v = 64;
         return v;
     }();
+    const int hot_slots = []() {
+        const char * e = std::getenv("MUSE_HOT_STATES");
+        int v = e ? std::atoi(e) : 4;
+        if (v < 0) v = 0;
+        if (v > 4) v = 4;
+        return v;
+    }();
     const bool prefix_debug = []() {
         const char * e = std::getenv("MUSE_PREFIX_DEBUG");
         return e && std::atoi(e) != 0;
@@ -222,6 +229,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         std::vector<std::shared_ptr<KvBlock>> kv_blocks;  // sorted, covers [kv_start, len)
         int kv_start = 0;  // rows below this still live in the GPU prefix
         int lcp = 0;
+        int hot_slot = -1;
         uint64_t last_used = 0;
     };
     std::vector<Checkpoint> checkpoints;
@@ -247,6 +255,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         cp.swa_blocks.clear();
         cp.draft_blocks.clear();
         cp.kv_blocks.clear();
+        cp.hot_slot = -1;
     };
     auto make_swa_block = [&](int start, int rows) {
         auto b = std::make_shared<StateBlock>();
@@ -364,6 +373,57 @@ int serve_loop(const std::string & model, const std::string & draft_path,
         }
         return total;
     };
+    bool hot_tried = false, hot_ready = false;
+    auto ensure_hot_cache = [&]() {
+        if (hot_tried) return hot_ready;
+        hot_tried = true;
+        if (hot_slots <= 0) return false;
+        try {
+            const bool draft_ok = draft.init_kv_cache(hot_slots);
+            const bool swa_ok = eng.init_swa_cache(hot_slots);
+            hot_ready = draft_ok && swa_ok;
+        } catch (...) {
+            hot_ready = false;
+        }
+        return hot_ready;
+    };
+    auto assign_hot_slot = [&](Checkpoint & cp, int parent) {
+        if (!ensure_hot_cache()) return;
+        int slot = -1;
+        if (parent >= 0 && parent < (int) checkpoints.size() &&
+            checkpoints[parent].hot_slot >= 0) {
+            slot = checkpoints[parent].hot_slot;
+            checkpoints[parent].hot_slot = -1;
+        } else {
+            std::vector<char> used((size_t) hot_slots, 0);
+            for (const auto & c : checkpoints) {
+                if (c.hot_slot >= 0 && c.hot_slot < hot_slots) used[(size_t) c.hot_slot] = 1;
+            }
+            for (int i = 0; i < hot_slots; ++i) {
+                if (!used[(size_t) i]) { slot = i; break; }
+            }
+            if (slot < 0) {
+                uint64_t oldest = ~0ull;
+                int victim = -1;
+                for (int i = 0; i < (int) checkpoints.size(); ++i) {
+                    const auto & c = checkpoints[i];
+                    if (c.hot_slot >= 0 && c.hot_slot < hot_slots && c.last_used <= oldest) {
+                        oldest = c.last_used;
+                        victim = i;
+                    }
+                }
+                if (victim >= 0) {
+                    slot = checkpoints[victim].hot_slot;
+                    checkpoints[victim].hot_slot = -1;
+                }
+            }
+        }
+        if (slot >= 0) {
+            cp.hot_slot = slot;
+            eng.save_swa_cache(slot);
+            draft.save_kv_cache(slot);
+        }
+    };
 
     std::cout << "READY vocab=" << vocab << " layers=" << eng.n_layers()
               << " max_ctx=" << max_ctx << " max_chunk=" << max_chunk
@@ -429,6 +489,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 cp.last_used = ++checkpoint_clock;
                 cp.logits = logits;
                 build_state_blocks(cp, -1, 0, n);
+                assign_hot_slot(cp, -1);
                 checkpoints.push_back(std::move(cp));
                 if (prefix_debug) {
                     std::fprintf(stderr, "prefix_cache: snap n=%d hit=0\n", n);
@@ -646,12 +707,18 @@ int serve_loop(const std::string & model, const std::string & draft_path,
             }
             if (identical) {
                 const Checkpoint & cp = checkpoints[best];
-                restore_swa_blocks(cp);
-                restore_draft_blocks(cp);
+                if (cp.hot_slot >= 0) {
+                    eng.restore_swa_cache(cp.hot_slot);
+                    draft.restore_kv_cache(cp.hot_slot);
+                } else {
+                    restore_swa_blocks(cp);
+                    restore_draft_blocks(cp);
+                }
                 logits = cp.logits;
             } else if (reuse) {
                 const Checkpoint & cp = checkpoints[best];
-                restore_swa_blocks(cp);
+                if (cp.hot_slot >= 0) eng.restore_swa_cache(cp.hot_slot);
+                else restore_swa_blocks(cp);
                 const int suffix_len = n_prompt - prev_len;
                 if (suffix_len > tail) {
                     const int captured_start = n_prompt - tail;
@@ -665,7 +732,8 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                     const float * f = eng.captured_features();
                     draft.inject(f, tail, captured_start);
                 } else {
-                    restore_draft_blocks(cp);
+                    if (cp.hot_slot >= 0) draft.restore_kv_cache(cp.hot_slot);
+                    else restore_draft_blocks(cp);
                     eng.set_capture_enabled(true);
                     eng.prefill(ids.data() + prev_len, suffix_len, prev_len, true, logits.data());
                     if (eng.captured_tokens() != suffix_len) {
@@ -699,6 +767,7 @@ int serve_loop(const std::string & model, const std::string & draft_path,
                 cp.last_used = ++checkpoint_clock;
                 cp.logits = logits;
                 build_state_blocks(cp, best, prev_len, n_prompt);
+                assign_hot_slot(cp, best);
                 checkpoints.push_back(std::move(cp));
                 while ((int) checkpoints.size() > max_checkpoints) {
                     int victim = 0;

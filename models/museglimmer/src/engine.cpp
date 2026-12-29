@@ -127,6 +127,12 @@ struct MuseEngine::Impl {
         uint8_t * stage[3][2] = {};
     };
     AsyncState async_state;
+    struct SwCache {
+        int slots = 0;
+        size_t dev_bytes[2] = {0, 0};
+        std::vector<uint8_t *> buf[2];
+    };
+    SwCache sw_cache;
 
     Impl(const std::string & path, const MuseEngineOptions & o) : gguf(path), opt(o) {
         if (opt.max_ctx <= 0 || opt.max_chunk <= 0) throw std::runtime_error("engine: bad max_ctx/max_chunk");
@@ -585,6 +591,12 @@ struct MuseEngine::Impl {
 
     ~Impl() {
         free_async_state();
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            for (uint8_t * p : sw_cache.buf[s]) if (p) cudaFree(p);
+            sw_cache.buf[s].clear();
+        }
+        sw_cache.slots = 0;
         for (int s = 0; s < 2; ++s) if (h_stage[s]) cudaFreeHost(h_stage[s]);
         for (const auto & a : allocs) {
             cudaSetDevice(a.dev);
@@ -1678,6 +1690,84 @@ struct MuseEngine::Impl {
         cudaSetDevice(prev_dev);
     }
 
+    bool init_swa_cache(int slots) {
+        if (slots <= 0) return false;
+        if (sw_cache.slots >= slots) return true;
+        if (sw_cache.slots > 0) return false;
+        size_t db[2] = {0, 0};
+        for (const auto & L : layers) {
+            if (!L.is_swa) continue;
+            const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+            db[L.device] += 2ull * (size_t) L.kv.capacity * stride;
+        }
+        bool ok = true;
+        for (int s = 0; s < 2 && ok; ++s) {
+            sw_cache.buf[s].assign((size_t) slots, nullptr);
+            cudaSetDevice(s);
+            for (int k = 0; k < slots; ++k) {
+                if (cudaMalloc(&sw_cache.buf[s][(size_t) k], db[s]) != cudaSuccess) {
+                    cudaGetLastError();
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            for (int s = 0; s < 2; ++s) {
+                cudaSetDevice(s);
+                for (uint8_t * p : sw_cache.buf[s]) if (p) cudaFree(p);
+                sw_cache.buf[s].clear();
+            }
+            return false;
+        }
+        sw_cache.slots = slots;
+        sw_cache.dev_bytes[0] = db[0];
+        sw_cache.dev_bytes[1] = db[1];
+        return true;
+    }
+
+    void save_swa_cache(int slot) const {
+        if (slot < 0 || slot >= sw_cache.slots) throw std::runtime_error("save_swa_cache: bad slot");
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "save swa cache get device");
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            uint8_t * base = sw_cache.buf[s][(size_t) slot];
+            size_t off = 0;
+            for (const auto & L : layers) {
+                if (!L.is_swa || L.device != s) continue;
+                const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+                const size_t bytes = (size_t) L.kv.capacity * stride;
+                ck(cudaMemcpy(base + off, L.kv.k, bytes, cudaMemcpyDeviceToDevice), "sw cache K");
+                off += bytes;
+                ck(cudaMemcpy(base + off, L.kv.v, bytes, cudaMemcpyDeviceToDevice), "sw cache V");
+                off += bytes;
+            }
+        }
+        cudaSetDevice(prev_dev);
+    }
+
+    void restore_swa_cache(int slot) {
+        if (slot < 0 || slot >= sw_cache.slots) throw std::runtime_error("restore_swa_cache: bad slot");
+        int prev_dev = 0;
+        ck(cudaGetDevice(&prev_dev), "restore swa cache get device");
+        for (int s = 0; s < 2; ++s) {
+            cudaSetDevice(s);
+            const uint8_t * base = sw_cache.buf[s][(size_t) slot];
+            size_t off = 0;
+            for (const auto & L : layers) {
+                if (!L.is_swa || L.device != s) continue;
+                const size_t stride = (size_t) L.kv.n_kv_heads * (L.kv.head_dim / 32) * 34;
+                const size_t bytes = (size_t) L.kv.capacity * stride;
+                ck(cudaMemcpy(L.kv.k, base + off, bytes, cudaMemcpyDeviceToDevice), "sw cache restore K");
+                off += bytes;
+                ck(cudaMemcpy(L.kv.v, base + off, bytes, cudaMemcpyDeviceToDevice), "sw cache restore V");
+                off += bytes;
+            }
+        }
+        cudaSetDevice(prev_dev);
+    }
+
     void save_swa_rows(void * host, int slot_start, int rows) const {
         if (!host || rows <= 0 || slot_start < 0) {
             throw std::runtime_error("save_swa_rows: bad range");
@@ -1889,6 +1979,9 @@ void MuseEngine::begin_save_swa_rows_async(void * host, int slot_start, int rows
     impl_->begin_save_swa_rows_async(host, slot_start, rows);
 }
 void MuseEngine::wait_state_saves() { impl_->wait_state_saves(); }
+bool MuseEngine::init_swa_cache(int slots) { return impl_->init_swa_cache(slots); }
+void MuseEngine::save_swa_cache(int slot) const { impl_->save_swa_cache(slot); }
+void MuseEngine::restore_swa_cache(int slot) { impl_->restore_swa_cache(slot); }
 void MuseEngine::restore_swa_rows(const void * host, int slot_start, int rows) {
     impl_->restore_swa_rows(host, slot_start, rows);
 }

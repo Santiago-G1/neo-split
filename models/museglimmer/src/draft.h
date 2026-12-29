@@ -27,6 +27,9 @@ public:
     void save_kv_rows(uint8_t * host, int slot_start, int rows) const;
     void begin_save_kv_rows_async(uint8_t * host, int slot_start, int rows);
     void wait_kv_saves();
+    bool init_kv_cache(int slots);
+    void save_kv_cache(int slot) const;
+    void restore_kv_cache(int slot);
     void restore_kv_rows(const uint8_t * host, int slot_start, int rows);
     void restore_kv_blocks(const uint8_t * const * hosts, const int * starts,
                            const int * rows, int nblocks);

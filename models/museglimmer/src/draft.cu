@@ -119,6 +119,12 @@ struct DFlashDraft::Impl {
         uint8_t * stage[3] = {};
     };
     AsyncState async_state;
+    struct KvHotCache {
+        int slots = 0;
+        size_t slot_bytes = 0;
+        std::vector<uint8_t *> buf;
+    };
+    KvHotCache kv_cache;
 
     // Work buffers (GPU0)
     float * feat = nullptr;
@@ -301,8 +307,54 @@ struct DFlashDraft::Impl {
         async_state.init = true;
     }
 
+    bool init_kv_cache(int slots) {
+        if (slots <= 0) return false;
+        if (kv_cache.slots >= slots) return true;
+        if (kv_cache.slots > 0) return false;
+        cudaSetDevice(0);
+        const size_t bytes = state_bytes();
+        kv_cache.buf.assign((size_t) slots, nullptr);
+        for (int k = 0; k < slots; ++k) {
+            if (cudaMalloc(&kv_cache.buf[(size_t) k], bytes) != cudaSuccess) {
+                cudaGetLastError();
+                for (uint8_t * p : kv_cache.buf) if (p) cudaFree(p);
+                kv_cache.buf.clear();
+                return false;
+            }
+        }
+        kv_cache.slots = slots;
+        kv_cache.slot_bytes = bytes;
+        return true;
+    }
+
+    void save_kv_cache(int slot) const {
+        if (slot < 0 || slot >= kv_cache.slots) throw std::runtime_error("draft: bad save_kv_cache slot");
+        cudaSetDevice(0);
+        uint8_t * base = kv_cache.buf[(size_t) slot];
+        for (int i = 0; i < n_layer; ++i) {
+            const size_t off = (size_t) i * 2 * kv_bytes;
+            ck(cudaMemcpy(base + off, kcache[i], kv_bytes, cudaMemcpyDeviceToDevice), "draft cache K");
+            ck(cudaMemcpy(base + off + kv_bytes, vcache[i], kv_bytes, cudaMemcpyDeviceToDevice), "draft cache V");
+        }
+    }
+
+    void restore_kv_cache(int slot) {
+        if (slot < 0 || slot >= kv_cache.slots) throw std::runtime_error("draft: bad restore_kv_cache slot");
+        cudaSetDevice(0);
+        const uint8_t * base = kv_cache.buf[(size_t) slot];
+        for (int i = 0; i < n_layer; ++i) {
+            const size_t off = (size_t) i * 2 * kv_bytes;
+            ck(cudaMemcpy(kcache[i], base + off, kv_bytes, cudaMemcpyDeviceToDevice), "draft cache restore K");
+            ck(cudaMemcpy(vcache[i], base + off + kv_bytes, kv_bytes, cudaMemcpyDeviceToDevice), "draft cache restore V");
+        }
+    }
+
     ~Impl() {
         free_async_state();
+        cudaSetDevice(0);
+        for (uint8_t * p : kv_cache.buf) if (p) cudaFree(p);
+        kv_cache.buf.clear();
+        kv_cache.slots = 0;
         for (int i = 0; i < n_layer; ++i) {
             if (kcache[i]) cudaFree(kcache[i]);
             if (vcache[i]) cudaFree(vcache[i]);
@@ -699,6 +751,12 @@ void DFlashDraft::begin_save_kv_rows_async(uint8_t * host, int slot_start, int r
 }
 
 void DFlashDraft::wait_kv_saves() { impl_->wait_kv_saves(); }
+
+bool DFlashDraft::init_kv_cache(int slots) { return impl_->init_kv_cache(slots); }
+
+void DFlashDraft::save_kv_cache(int slot) const { impl_->save_kv_cache(slot); }
+
+void DFlashDraft::restore_kv_cache(int slot) { impl_->restore_kv_cache(slot); }
 
 void DFlashDraft::restore_kv_blocks(const uint8_t * const * hosts, const int * starts,
                                     const int * rows, int nblocks) {

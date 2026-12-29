@@ -69,6 +69,9 @@ public:
     void save_swa_rows(void * host, int slot_start, int rows) const;
     void begin_save_swa_rows_async(void * host, int slot_start, int rows);
     void wait_state_saves();
+    bool init_swa_cache(int slots);
+    void save_swa_cache(int slot) const;
+    void restore_swa_cache(int slot);
     void restore_swa_rows(const void * host, int slot_start, int rows);
     void restore_swa_blocks(const void * const * hosts, const int * starts,
                             const int * rows, int nblocks);
