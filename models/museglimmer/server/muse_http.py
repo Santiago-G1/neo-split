@@ -11,6 +11,7 @@ import codecs
 import copy
 import json
 import logging
+import math
 import re
 import secrets
 import subprocess
@@ -141,17 +142,48 @@ class EngineClient:
                 raise RuntimeError(line.strip())
             LOG.info("engine: %s", line.strip())
 
-    def generate(self, prompt_ids: list[int], max_new: int, stops: list[int]):
+    def snap(self, prefix_ids: list[int]) -> None:
         if not self.proc or not self.ready or self.proc.poll() is not None:
             raise RuntimeError("engine is not running")
         assert self.proc.stdin is not None and self.proc.stdout is not None
-        req = ["GEN", str(len(prompt_ids)), str(max_new), str(len(stops))]
+        req = ["SNAP", str(len(prefix_ids))] + [str(x) for x in prefix_ids]
+        self.proc.stdin.write(" ".join(req) + "\n")
+        self.proc.stdin.flush()
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                self.ready = False
+                raise RuntimeError("engine process exited during snap")
+            line = line.rstrip("\n")
+            if line.startswith("SNAP OK"):
+                return
+            if line.startswith("ERROR "):
+                raise RuntimeError(line[6:])
+
+    def generate(self, prompt_ids: list[int], max_new: int, stops: list[int],
+                 on_token=None, sampler: dict | None = None,
+                 snap_ids: list[int] | None = None):
+        if not self.proc or not self.ready or self.proc.poll() is not None:
+            raise RuntimeError("engine is not running")
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        if snap_ids:
+            self.snap(snap_ids)
+        if sampler is None:
+            req = ["GEN", str(len(prompt_ids)), str(max_new), str(len(stops))]
+        else:
+            req = [
+                "GEN2", str(len(prompt_ids)), str(max_new), str(len(stops)),
+                str(int(sampler["seed"]) & 0xFFFFFFFFFFFFFFFF),
+                repr(float(sampler["temperature"])), repr(float(sampler["top_p"])),
+                str(int(sampler["top_k"])),
+            ]
         req += [str(x) for x in stops]
         req += [str(x) for x in prompt_ids]
         self.proc.stdin.write(" ".join(req) + "\n")
         self.proc.stdin.flush()
         out_ids: list[int] = []
         meta = {}
+        callback_error: Exception | None = None
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -161,7 +193,15 @@ class EngineClient:
             if line.startswith("BEGIN"):
                 continue
             if line.startswith("TOK "):
-                out_ids.append(int(line[4:].strip()))
+                tid = int(line[4:].strip())
+                out_ids.append(tid)
+                if on_token is not None and callback_error is None:
+                    try:
+                        on_token(tid)
+                    except Exception as e:
+                        # Keep draining the engine so its request protocol and KV state
+                        # stay consistent, then surface the callback error to the caller.
+                        callback_error = e
                 continue
             if line.startswith("END "):
                 parts = line.split()
@@ -170,6 +210,8 @@ class EngineClient:
             if line.startswith("ERROR "):
                 raise RuntimeError(line[6:])
             # ignore unexpected progress lines
+        if callback_error is not None:
+            raise callback_error
         return out_ids, meta
 
 
@@ -225,7 +267,8 @@ class ChatFrontend:
 
     def render(self, messages: list[dict], tools: list[dict] | None,
                tool_choice: Any = None, response_format: Any = None,
-               reasoning_effort: str | None = None) -> str:
+               reasoning_effort: str | None = None,
+               add_generation_prompt: bool = True) -> str:
         msgs = self._normalize_messages(messages)
         ts = tools
         if tool_choice == "none":
@@ -240,7 +283,7 @@ class ChatFrontend:
         ctx = {
             "messages": msgs,
             "tools": ts,
-            "add_generation_prompt": True,
+            "add_generation_prompt": add_generation_prompt,
             "bos_token": self.tok.bos_text,
             "reasoning_effort": effort,
             "cutoff_date": "2026-02-28",
@@ -402,6 +445,170 @@ class ChatFrontend:
         return {"content": content, "reasoning_content": reasoning, "tool_calls": tool_calls}
 
 
+class StreamingOutputParser:
+    """Incremental counterpart of ChatFrontend.parse_output for live deltas."""
+
+    def __init__(self, frontend: ChatFrontend, tools: list[dict] | None,
+                 on_delta, on_tool_call) -> None:
+        self.frontend = frontend
+        self.tools = tools
+        self.on_delta = on_delta
+        self.on_tool_call = on_tool_call
+        self.content_out = ""
+        self.reasoning_out = ""
+        self.content_count = 0
+        self.reasoning_count = 0
+        self.tool_calls: list[dict] = []
+        self.saw_tool = False
+        self.all_ids: list[int] = []
+        self.state = "header"
+        self.header = bytearray()
+        self.body = bytearray()
+        self.mode: str | None = None
+        self.recipient: str | None = None
+        self.decoder = None
+        self.part_nonempty = False
+        self.reasoning_pending = ""
+
+    def _append_final(self, kind: str, text: str) -> None:
+        if kind == "reasoning":
+            self.reasoning_out += text
+        else:
+            self.content_out += text
+
+    def _emit_text(self, kind: str, text: str) -> None:
+        if kind == "reasoning":
+            if not self.part_nonempty:
+                self.reasoning_pending += text
+                if not self.reasoning_pending.strip():
+                    return
+                prefix = "\n\n" if self.reasoning_count > 0 else ""
+                out = prefix + self.reasoning_pending
+                self.reasoning_pending = ""
+                self.part_nonempty = True
+            else:
+                out = text
+        else:
+            if not self.part_nonempty:
+                prefix = "\n" if self.content_count > 0 else ""
+                self.part_nonempty = True
+            else:
+                prefix = ""
+            out = prefix + text
+        self._append_final(kind, out)
+        self.on_delta(kind, out)
+
+    def _close_message(self) -> None:
+        if self.mode is None:
+            return
+        kind = self.mode
+        if kind in ("content", "reasoning") and self.decoder is not None:
+            tail = self.decoder.decode(b"", final=True)
+            if tail:
+                self._emit_text(kind, tail)
+            if self.part_nonempty:
+                if kind == "reasoning":
+                    self.reasoning_count += 1
+                else:
+                    self.content_count += 1
+        elif kind == "tool":
+            text = self.body.decode("utf-8", "replace")
+            calls = self.frontend.parse_atem_tool_calls(text, self.recipient or "", self.tools)
+            if calls:
+                for tc in calls:
+                    index = len(self.tool_calls)
+                    self.tool_calls.append(tc)
+                    self.on_tool_call(index, tc)
+                self.saw_tool = True
+            elif text.strip():
+                # malformed tool turn: keep the text visible instead of dropping it
+                self.part_nonempty = False
+                self.decoder = None
+                self._emit_text("content", text)
+                if self.part_nonempty:
+                    self.content_count += 1
+        self.mode = None
+        self.recipient = None
+        self.body = bytearray()
+        self.decoder = None
+        self.part_nonempty = False
+        self.reasoning_pending = ""
+
+    def process(self, tid: int) -> None:
+        ids = self.frontend.tok.ids
+        self.all_ids.append(tid)
+        if tid == ids["message"]:
+            h = self.header.decode("utf-8", "replace").strip()
+            self.header = bytearray()
+            if h.startswith("assistant"):
+                h = h[len("assistant"):].strip()
+            m = re.match(r"^to=(\S+)", h)
+            if m:
+                recipient = m.group(1)
+                if recipient == "self":
+                    new_mode = "reasoning"
+                elif recipient in ("user", "commentary"):
+                    new_mode = "content"
+                else:
+                    new_mode = "tool"
+            else:
+                recipient = "user"
+                new_mode = "content"
+            if self.mode is not None:
+                self._close_message()
+            self.mode = new_mode
+            self.recipient = recipient
+            self.body = bytearray() if m is not None else bytearray(h.encode("utf-8"))
+            self.decoder = (codecs.getincrementaldecoder("utf-8")("replace")
+                            if new_mode in ("content", "reasoning") else None)
+            self.part_nonempty = False
+            self.reasoning_pending = ""
+            if m is None and self.body and self.decoder is not None:
+                text = self.decoder.decode(bytes(self.body))
+                if text:
+                    self._emit_text(new_mode, text)
+            self.state = "content"
+            return
+        if tid in (ids["eom"], ids["eot"], ids["eos"]):
+            self._close_message()
+            self.header = bytearray()
+            self.state = "header"
+            return
+        if tid == ids["start"]:
+            if self.mode is not None:
+                self._close_message()
+            self.header = bytearray()
+            self.state = "header"
+            return
+        if tid in self.frontend.control:
+            return
+        piece = self.frontend.tok.pieces[tid] if 0 <= tid < len(self.frontend.tok.pieces) else b""
+        if self.state == "header":
+            self.header += piece
+        elif self.mode is not None:
+            if self.saw_tool and self.mode != "tool":
+                return
+            self.body += piece
+            if self.mode in ("content", "reasoning") and self.decoder is not None:
+                text = self.decoder.decode(piece)
+                if text:
+                    self._emit_text(self.mode, text)
+
+    def finish(self) -> dict:
+        if self.mode is not None:
+            self._close_message()
+        if not self.content_out and not self.reasoning_out and not self.tool_calls:
+            raw = self.frontend.tok.detokenize(
+                [t for t in self.all_ids if t not in self.frontend.control])
+            content = raw.decode("utf-8", "replace")
+            if content:
+                self.content_out = content
+                self.on_delta("content", content)
+        return {"content": self.content_out,
+                "reasoning_content": self.reasoning_out,
+                "tool_calls": self.tool_calls}
+
+
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
@@ -458,6 +665,40 @@ class Handler(BaseHTTPRequestHandler):
 
     def _error(self, status: int, message: str) -> None:
         self._json(status, {"error": {"message": message, "type": "invalid_request_error"}})
+
+    @staticmethod
+    def _sampler_params(req: dict) -> dict[str, Any]:
+        extra = req.get("extra_body") if isinstance(req.get("extra_body"), dict) else {}
+
+        def get_value(name: str, default: Any) -> Any:
+            return req[name] if name in req else extra.get(name, default)
+
+        try:
+            temperature = float(get_value("temperature", 0.0))
+        except (TypeError, ValueError):
+            temperature = 0.0
+        if not math.isfinite(temperature) or temperature < 0:
+            temperature = 0.0
+        try:
+            top_p = float(get_value("top_p", 1.0))
+        except (TypeError, ValueError):
+            top_p = 1.0
+        if not math.isfinite(top_p) or top_p <= 0 or top_p > 1:
+            top_p = 1.0
+        try:
+            top_k = max(0, int(get_value("top_k", 0)))
+        except (TypeError, ValueError):
+            top_k = 0
+        seed = get_value("seed", None)
+        if seed is None:
+            seed = secrets.randbits(63)
+        else:
+            try:
+                seed = int(seed)
+            except (TypeError, ValueError):
+                seed = secrets.randbits(63)
+        return {"seed": seed, "temperature": temperature, "top_p": top_p, "top_k": top_k,
+                "greedy": temperature == 0.0 or top_k == 1}
 
     def do_GET(self) -> None:  # noqa: N802
         if not maybe_auth(self, self.state.args):
@@ -523,6 +764,18 @@ class Handler(BaseHTTPRequestHandler):
         if not prompt_ids:
             self._error(400, "empty prompt")
             return
+        snap_ids = None
+        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+            try:
+                sys_text = self.state.frontend.render(
+                    messages[:1], tools, tool_choice=req.get("tool_choice"),
+                    response_format=req.get("response_format"),
+                    reasoning_effort=effort, add_generation_prompt=False)
+                cand = self.state.tokenizer.tokenize(sys_text)
+                if 256 <= len(cand) < len(prompt_ids) and prompt_ids[:len(cand)] == cand:
+                    snap_ids = cand
+            except Exception:
+                snap_ids = None
         if len(prompt_ids) >= self.state.args.max_ctx:
             self._error(400, f"prompt is {len(prompt_ids)} tokens; max_ctx is {self.state.args.max_ctx}")
             return
@@ -543,14 +796,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         max_new = max(1, min(max_new, room))
         stops = [self.state.ids["eos"], self.state.ids["eot"]]
-        seed = req.get("seed")
+        sampler = self._sampler_params(req)
+        engine_sampler = None if sampler["greedy"] else sampler
         stream = bool(req.get("stream", False))
         start = time.time()
-        LOG.info("request model=%s messages=%d prompt_tokens=%d max_new=%d stream=%s",
-                 req.get("model"), len(messages), len(prompt_ids), max_new, stream)
+        LOG.info("request model=%s messages=%d prompt_tokens=%d max_new=%d stream=%s temp=%g top_p=%g top_k=%d greedy=%s",
+                 req.get("model"), len(messages), len(prompt_ids), max_new, stream,
+                 sampler["temperature"], sampler["top_p"], sampler["top_k"], sampler["greedy"])
+        if stream:
+            self._stream_chat_completions(req, tools, prompt_ids, max_new, stops, sampler, start,
+                                          snap_ids)
+            return
         with self.state.lock:
             try:
-                out_ids, meta = self.state.engine.generate(prompt_ids, max_new, stops)
+                out_ids, meta = self.state.engine.generate(prompt_ids, max_new, stops,
+                                                           sampler=engine_sampler,
+                                                           snap_ids=snap_ids)
             except Exception as e:
                 self._error(503, f"engine generation failed: {e}")
                 return
@@ -573,50 +834,92 @@ class Handler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
             "usage": usage,
         }
-        if stream:
-            self._send_sse(resp, parsed, finish, usage, req)
-        else:
-            self._json(200, resp)
+        self._json(200, resp)
 
-    def _send_sse(self, resp: dict, parsed: dict, finish: str, usage: dict, req: dict) -> None:
+    def _stream_chat_completions(self, req: dict, tools: list[dict] | None,
+                                 prompt_ids: list[int], max_new: int, stops: list[int],
+                                 sampler: dict[str, Any], start: float,
+                                 snap_ids: list[int] | None = None) -> None:
+        engine_sampler = None if sampler["greedy"] else sampler
+        response_id = "chatcmpl-" + secrets.token_hex(12)
+        created = int(time.time())
+        model = req.get("model") or self.state.model_id
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
 
-        def emit(obj: Any) -> None:
-            data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
-            self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
-            self.wfile.flush()
+        disconnected = False
 
-        base = {"id": resp["id"], "object": "chat.completion.chunk", "created": resp["created"],
-                "model": resp["model"]}
-        emit({**base, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
-        text = parsed["reasoning_content"]
-        if text:
-            step = max(64, self.state.args.stream_chunk_chars)
-            for i in range(0, len(text), step):
-                emit({**base, "choices": [{"index": 0, "delta": {"reasoning_content": text[i:i + step]},
-                                            "finish_reason": None}]})
-        text = parsed["content"]
-        if text:
-            step = max(64, self.state.args.stream_chunk_chars)
-            for i in range(0, len(text), step):
-                emit({**base, "choices": [{"index": 0, "delta": {"content": text[i:i + step]},
-                                            "finish_reason": None}]})
-        for i, tc in enumerate(parsed["tool_calls"]):
+        def emit(obj: Any) -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+            try:
+                self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                disconnected = True
+
+        base = {"id": response_id, "object": "chat.completion.chunk",
+                "created": created, "model": model}
+        emit({**base, "choices": [{"index": 0, "delta": {"role": "assistant"},
+                                    "finish_reason": None}]})
+
+        def on_delta(kind: str, text: str) -> None:
+            if not text:
+                return
+            field = "reasoning_content" if kind == "reasoning" else "content"
+            emit({**base, "choices": [{"index": 0, "delta": {field: text},
+                                        "finish_reason": None}]})
+
+        def on_tool_call(index: int, tc: dict) -> None:
             emit({**base, "choices": [{"index": 0, "delta": {"tool_calls": [{
-                "index": i, "id": tc["id"], "type": "function",
-                "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]},
+                "index": index, "id": tc["id"], "type": "function",
+                "function": {"name": tc["function"]["name"],
+                             "arguments": tc["function"]["arguments"]},
             }]}, "finish_reason": None}]})
+
+        parser = StreamingOutputParser(self.state.frontend, tools, on_delta, on_tool_call)
+        try:
+            with self.state.lock:
+                out_ids, meta = self.state.engine.generate(
+                    prompt_ids, max_new, stops, on_token=parser.process,
+                    sampler=engine_sampler, snap_ids=snap_ids)
+            parsed = parser.finish()
+        except Exception as e:
+            LOG.exception("stream generation failed")
+            emit({"error": {"message": f"engine generation failed: {e}",
+                            "type": "server_error"}})
+            if not disconnected:
+                try:
+                    done = b"data: [DONE]\n\n"
+                    self.wfile.write(f"{len(done):X}\r\n".encode("ascii") + done + b"\r\n")
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            return
+
+        finish = "tool_calls" if parsed["tool_calls"] else (
+            "length" if meta.get("reason") in ("max_new", "ctx") else "stop")
+        usage = {"prompt_tokens": len(prompt_ids), "completion_tokens": len(out_ids),
+                 "total_tokens": len(prompt_ids) + len(out_ids)}
+        LOG.info("done prompt_tokens=%d completion_tokens=%d finish=%s ms=%d stream=1",
+                 len(prompt_ids), len(out_ids), finish, int((time.time() - start) * 1000))
         emit({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
         if (req.get("stream_options") or {}).get("include_usage"):
             emit({**base, "choices": [], "usage": usage})
-        done = b"data: [DONE]\n\n"
-        self.wfile.write(f"{len(done):X}\r\n".encode("ascii") + done + b"\r\n")
-        self.wfile.write(b"0\r\n\r\n")
-        self.wfile.flush()
+        if not disconnected:
+            try:
+                done = b"data: [DONE]\n\n"
+                self.wfile.write(f"{len(done):X}\r\n".encode("ascii") + done + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
 
 def main() -> int:
@@ -628,10 +931,10 @@ def main() -> int:
     ap.add_argument("--tok-cache", default="")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8090)
-    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--max-ctx", type=int, default=1048576)
     ap.add_argument("--max-chunk", type=int, default=128)
     ap.add_argument("--n-draft", type=int, default=15)
-    ap.add_argument("--max-prompt-tokens", type=int, default=262000)
+    ap.add_argument("--max-prompt-tokens", type=int, default=1048576)
     ap.add_argument("--default-max-tokens", type=int, default=8192)
     ap.add_argument("--reasoning-effort", default="high")
     ap.add_argument("--stream-chunk-chars", type=int, default=256)
