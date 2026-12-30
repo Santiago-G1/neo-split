@@ -7,5 +7,17 @@ bench/charts/out/
 neo.conf
 models/*
 !models/museglimmer/
+!models/museglimmer-mg/
+models/museglimmer-mg/bin/
+models/museglimmer-mg/*.diff
+models/museglimmer-mg/README.md
+models/museglimmer-mg/source/engine-mg/mg
+models/museglimmer-mg/source/engine-mg/engine-mg/
+models/museglimmer-mg/source/engine-mg/serve/
+models/museglimmer-mg/source/engine-mg/tools/*
+!models/museglimmer-mg/source/engine-mg/tools/sassfix.py
+!models/museglimmer-mg/source/engine-mg/tools/sassfix_hazards.py
+models/museglimmer-mg/source/engine-mg/.gitignore
+models/museglimmer-mg/source/engine-mg/README.md
 *.bak-*
 engine/tests/test_deq_gpu
