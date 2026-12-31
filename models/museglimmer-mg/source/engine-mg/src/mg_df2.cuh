@@ -222,6 +222,91 @@ __global__ void __launch_bounds__(1024) k_d2_joinp(const float* __restrict__ par
             for (int w = 0; w < W; ++w) xn[row + i + w] = v[j][w] * sc * wn[i + w];
     }
 }
+
+// bf16 version of k_d2_joinp (MG_D2_BF16): half the exchange bytes, same thread mapping as k_joinp16 (W=4, J=2)
+__device__ __forceinline__ unsigned mg_bf16_bits(float x) {
+    unsigned u = __float_as_uint(x);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return u >> 16;
+}
+template <int NSEG>
+__global__ void __launch_bounds__(1024) k_d2_joinp_bf16(const float* __restrict__ part, size_t ss, XchF X, unsigned k, int c,
+                                                         const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
+                                                         const float* __restrict__ wn, float* __restrict__ xn) {
+    constexpr int W = 4, J = 2;
+    __shared__ float red[32];
+    const int t = blockIdx.x, u = threadIdx.x;
+    const size_t row = (size_t) t * N;
+    const size_t slot = (size_t) (k % XSLOTS) * WMAXB * (N / 4) + (size_t) t * (N / 4);
+    const float* dt = d ? d + (size_t) t * D2DYN + 2 * D2NG : nullptr;
+    float v[J][W], sq = 0.f;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = W * (u + 1024 * j);
+        if (i >= N) continue;
+#pragma unroll
+        for (int w = 0; w < W; ++w) {
+            float a[NSEG];
+#pragma unroll
+            for (int s = 0; s < NSEG; ++s) a[s] = __ldg(part + (size_t) s * ss + row + i + w);
+#pragma unroll
+            for (int s = 1; s < NSEG; ++s) a[0] += a[s];
+            v[j][w] = a[0];
+            if (d) {
+                v[j][w] *= b[i + w] + dt[i / D2G];
+                if (t > 0) {
+                    float pv[NSEG];
+#pragma unroll
+                    for (int s = 0; s < NSEG; ++s) pv[s] = __ldg(part + (size_t) s * ss + row - N + i + w);
+#pragma unroll
+                    for (int s = 1; s < NSEG; ++s) pv[0] += pv[s];
+                    v[j][w] += (b[N + i + w] + dt[D2NG + i / D2G]) * pv[0];
+                }
+            }
+        }
+        const unsigned long long w = (unsigned long long) (mg_bf16_bits(v[j][0]) | (mg_bf16_bits(v[j][1]) << 16)) |
+                                     ((unsigned long long) (mg_bf16_bits(v[j][2]) | (mg_bf16_bits(v[j][3]) << 16)) << 32);
+        ((unsigned long long*) X.send)[slot + (size_t) i / 4] = w;
+    }
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = W * (u + 1024 * j);
+        if (i >= N) continue;
+        volatile unsigned long long* q = (volatile unsigned long long*) X.recv + slot + (size_t) i / 4;
+        unsigned long long w = q[0];
+        const long long t0 = clock64();
+        while ((unsigned) w == XNIL || (unsigned) (w >> 32) == XNIL) {
+            w = q[0];
+            if (clock64() - t0 > 30000000000LL) {
+                printf("mg: window exchange %u waits too long\n", k);
+                __trap();
+            }
+        }
+        q[0] = ~0ull;
+        const unsigned l0 = (unsigned) w, h0 = (unsigned) (w >> 32);
+        float o[4];
+        o[0] = __uint_as_float((l0 & 0xffffu) << 16);
+        o[1] = __uint_as_float(l0 & 0xffff0000u);
+        o[2] = __uint_as_float((h0 & 0xffffu) << 16);
+        o[3] = __uint_as_float(h0 & 0xffff0000u);
+#pragma unroll
+        for (int ww = 0; ww < W; ++ww) {
+            v[j][ww] = c == 0 ? v[j][ww] + o[ww] : o[ww] + v[j][ww];
+            if (d) v[j][ww] += x[row + i + ww];
+            sq = fmaf(v[j][ww], v[j][ww], sq);
+        }
+#pragma unroll
+        for (int ww = 0; ww < W; ++ww) x[row + i + ww] = v[j][ww];
+    }
+    const float sc = rsqrtf(block_sum(sq, red) / N + EPS);
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = W * (u + 1024 * j);
+        if (i < N)
+#pragma unroll
+            for (int w = 0; w < W; ++w) xn[row + i + w] = v[j][w] * sc * wn[i + w];
+    }
+}
 // the input side: the convolution of the rows xn with their projections (D2SEG parts, dp; their sum also into d for the output side),
 // straight into the product's vectors. Grid R blocks of 1024
 __global__ void __launch_bounds__(1024) k_d2_convp(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b,

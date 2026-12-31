@@ -13,7 +13,7 @@ namespace mg {
 constexpr int WMAXB = 8;   // the most tokens a window takes (a token and 7 drafts), the rows of a drafter block
 // the column parts of the products (tools/lrbench.cu): fixed, they decide the last bits; known at compile time, so a reader's loads of all parts are in
 // flight together (one after another they cost ~0.5 us each, 16 to 32 a kernel, 21 Dec)
-constexpr int SG_QKV = 6, SG_O = 4, SG_GU = 4, SG_D = 4, SG_HEAD = 1, SG_D2KV = 4, SG_D2FC = 5;
+constexpr int SG_QKV = 6, SG_O = 4, SG_GU = 2, SG_D = 4, SG_HEAD = 1, SG_D2KV = 4, SG_D2FC = 5;
 __device__ __forceinline__ float4 f4add(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
 
 // IL32: piece p (0: the header, 1..8: the nibbles) of superblock b of row 32 g + l at ((g nb + b) 9 + p) 32 + l (uint4)
@@ -495,10 +495,19 @@ __global__ void __launch_bounds__(1024) k_argmax_t(const float* __restrict__ l0,
     }
 }
 
+// RoPE's cos/sin for the window's T positions: one block a token, the same arithmetic k_qkw did inline
+__global__ void __launch_bounds__(HD) k_rope_tab(float* __restrict__ out, int pos0, float base) {
+    const int t = threadIdx.x, tok = blockIdx.x;
+    const float theta_scale = powf(base, -2.0f / HD);
+    float theta = (float) (pos0 + tok);
+    for (int i = 0; i < (t >> 1); ++i) theta *= theta_scale;
+    out[(size_t) tok * 2 * HD + t] = cosf(theta);
+    out[(size_t) tok * 2 * HD + HD + t] = sinf(theta);
+}
 // k_qk for windows: q | k | v | gate rows in nseg column parts ss floats apart; the sums, then k_qk's norms and RoPE; q and the gate
 // go back in place (part 0). Grid (QHC + 1, T)
 __global__ void __launch_bounds__(128) k_qkw(float* __restrict__ qkvg, int stride, const float* __restrict__ qw, const float* __restrict__ kw,
-                                             int pos0, int rope, float base, void* __restrict__ Kc, void* __restrict__ Vc, int cap,
+                                             int pos0, int rope, const float* __restrict__ rtab, void* __restrict__ Kc, void* __restrict__ Vc, int cap,
                                              size_t ss, int q8 = 0) {
     __shared__ float red[32], sv[HD];
     const int h = blockIdx.x, t = threadIdx.x, pos = pos0 + blockIdx.y;
@@ -520,15 +529,14 @@ __global__ void __launch_bounds__(128) k_qkw(float* __restrict__ qkvg, int strid
     if (rope) {
         sv[t] = val;
         __syncthreads();
-        const float theta_scale = powf(base, -2.0f / HD);
-        float theta = (float) pos;
-        for (int i = 0; i < (t >> 1); ++i) theta *= theta_scale;
-        const float cs = cosf(theta), sn = sinf(theta);
+        const float* rb = rtab + (size_t) blockIdx.y * 2 * HD;
+        const float cs = rb[t], sn = rb[HD + t];
         const float x0 = sv[t & ~1], x1 = sv[t | 1];
         val = (t & 1) ? x0 * sn + x1 * cs : x0 * cs - x1 * sn;
     }
     if (h == QHC) {
-        const int slot = pos % cap;
+        const int cm = cap - 1;
+        const int slot = (cap & cm) == 0 ? (pos & cm) : pos % cap;
         if (q8) {
             sv[t] = val;
             fwht128_s(sv, t);

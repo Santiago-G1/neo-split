@@ -203,7 +203,9 @@ struct Drafter {
     void joinp(Card& K, int T, const float* dy, const float* b, float* x, const float* wn, float* xn) {
         const size_t ss = (size_t) T * N;
         const unsigned k = K.jk++;
+        static const bool bf16 = [] { const char* v = std::getenv("MG_D2_BF16"); return v && std::atoi(v) != 0; }();
         if (E.xw == 4) k_d2_joinp<4, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);
+        else if (E.xw == 2 && bf16) k_d2_joinp_bf16<NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, k, K.c, dy, b, x, wn, xn);
         else if (E.xw == 2) k_d2_joinp<2, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);
         else k_d2_joinp<1, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);
     }
@@ -299,13 +301,13 @@ struct Drafter {
         hmvp(K, W, rows, x, T, p);
         k_d2_seg<<<cdiv(rows * T, 256), 256, 0, K.st>>>(p, rows, T, y);
     }
-    void block(int c, int P) {
+    void block(int c, int P, int k) {
         Card& K = M.cards[c];
         Dev& d = D[c];
         CK(cudaMemcpyAsync(d.x, hx, N * 4, cudaMemcpyHostToDevice, K.st));
         k_d2_mask<<<cdiv((R - 1) * N, 256), 256, 0, K.st>>>(d.maskrow, R, d.x);
         const int lo = std::max({P - (D2WIN - 1), inj_lo, 0}), zb = lo / WT, S = (P + R - 1) / WT - zb + 1;
-        const dim3 ag(S, 8);
+        const dim3 ag(8, S);
         const float scale = 1.f / sqrtf((float) HD);
         k_rms_t<<<R, 1024, 0, K.st>>>(d.x, d.L[0].an, d.xn, nullptr, N, EPS);
         for (int il = 0; il < D2L; ++il) {
@@ -321,12 +323,12 @@ struct Drafter {
             joinp<SG_O>(K, R, d.dyn, L.ab + 2 * N, d.x, L.fn, d.xn);
             hmvp(K, L.pf, D2DYN, d.xn, R, d.dynp);
             k_d2_convp<<<R, 1024, 0, K.st>>>(d.xn, d.dynp, R, L.fb, d.dyn, K.lx);
-            E.lr_T(K, Engine::GU, L.gu, K.lx, R, d.gu, 2 * FFC);
-            E.lr<1>(K, Engine::WD, L.fd, d.gu, 2 * FFC, R, K.part, N);
+            E.lr_T(K, Engine::GU, L.gu, K.lx, R, d.gu, 2 * FFC, 4);
+            E.lr<1, 4>(K, Engine::WD, L.fd, d.gu, 2 * FFC, R, K.part, N, 4);
             joinp<SG_D>(K, R, d.dyn, L.fb + 2 * N, d.x, il + 1 < D2L ? d.L[il + 1].an : d.outn, d.xn);
         }
         const float* hid = d.xn + N;
-        const int n = R - 1, span = cdiv(VH, D2TS);
+        const int n = std::min(R - 1, k), span = cdiv(VH, D2TS);
         E.lr<0>(K, Engine::HEAD, K.out, hid, N, n, d.logits, VH);
         k_d2_top16<<<dim3(n, D2TS), 128, 0, K.st>>>(d.logits, nullptr, VH, VH, span, c * VH, d.tv1, d.ti1);
         k_d2_top16<<<dim3(n, 1), 128, 0, K.st>>>(d.tv1, d.ti1, D2TS * D2K, D2TS * D2K, D2TS * D2K, 0, d.tv, d.ti);
@@ -348,7 +350,7 @@ struct Drafter {
         g_pool.both([&](int c) {
             CK(cudaSetDevice(c));
             if (n > 0) inject_window(c, p0, n);
-            block(c, P);
+            block(c, P, k);
             CK(cudaStreamSynchronize(M.cards[c].st));
         });
         top = std::max(top, P + R);

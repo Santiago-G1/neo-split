@@ -93,6 +93,32 @@ static void deq_q4k_row(const uint8_t* row, int nb, float* y) {
     }
 }
 
+// Q4_K token-embedding rows to f32 on the GPU, bit-identical to deq_q4k_row (no FMA contraction)
+__global__ void __launch_bounds__(256) k_emb_deq(const uint8_t* __restrict__ src, float* __restrict__ dst, int T) {
+    const int t = blockIdx.x, tid = threadIdx.x, j = tid >> 6, l = tid & 63;
+    if (t >= T) return;
+    const uint8_t* row = src + (size_t) t * NBN * QB;
+    float* y = dst + (size_t) t * N;
+    for (int b = 0; b < NBN; ++b) {
+        const uint8_t* blk = row + (size_t) b * QB;
+        const uint16_t dh = (uint16_t) (blk[0] | (blk[1] << 8)), mh = (uint16_t) (blk[2] | (blk[3] << 8));
+        const float d = __half2float(__ushort_as_half(dh)), dm = __half2float(__ushort_as_half(mh));
+        const uint8_t* sc = blk + 4;
+        const uint8_t* q = blk + 16;
+        auto smk = [&](int jj, int& dd, int& mm) {
+            if (jj < 4) dd = sc[jj] & 63, mm = sc[jj + 4] & 63;
+            else dd = (sc[jj + 4] & 0xF) | ((sc[jj - 4] >> 6) << 4), mm = (sc[jj + 4] >> 4) | ((sc[jj] >> 6) << 4);
+        };
+        int s1, m1, s2, m2;
+        smk(2 * j, s1, m1), smk(2 * j + 1, s2, m2);
+        const float d1 = __fmul_rn(d, (float) s1), mm1 = __fmul_rn(dm, (float) m1);
+        const float d2 = __fmul_rn(d, (float) s2), mm2 = __fmul_rn(dm, (float) m2);
+        const int li = l & 31;
+        const int qv = l < 32 ? (q[32 * j + li] & 0xF) : (q[32 * j + li] >> 4);
+        const float v = __fsub_rn(__fmul_rn(l < 32 ? d1 : d2, (float) qv), l < 32 ? mm1 : mm2);
+        y[(size_t) b * QK + 64 * j + l] = v;
+    }
+}
 __global__ void __launch_bounds__(256) k_conv_f16(const float* __restrict__ in, __half* __restrict__ out, size_t n) {
     size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (i + 3 < n) {
@@ -114,6 +140,7 @@ struct Layer {
     int cap = 0;
     bool swa = true;
     bool q8 = false;   // global layers: q8+FWHT; window (SWA) layers: f16
+    __half *kc = nullptr, *vc = nullptr;   // decode f16 cache slices of this global layer's K/V (in kv16)
 };
 constexpr int QKVG = 2 * QC + 2 * HD;   // a token's q | k | v | gate on a card
 constexpr int WMAX = WMAXB;                // the most tokens a window takes (a token and 7 drafts)
@@ -126,14 +153,16 @@ struct Card {
     std::vector<std::unique_ptr<fnx::ElasticRegion>> el;   // MG_VRAM_ELASTIC: the global layers' K and V regions
     cudaStream_t st{};
     std::vector<Layer> L;
-    __half* kv16[2][2] = {};   // f16 scratch of the global layers' K/V for the prefill attention (half, K/V)
+    __half* kv16[4][2] = {};   // f16 scratch of the global layers' K/V for the prefill attention (stream, K/V)
     int sms = 56;               // SMs on the card (h2 wave model)
     Mat out;
     float* onorm = nullptr;
+    float* rope_tab = nullptr;   // cos/sin of the window's T positions, WMAX x 2 HD
     // a chunk's rows (TMAX of each): x the residual, xa the normed input (f32; xa16 f16 for the products), qkvg, o (o16), part (the
     // partials of Wo / Wdown), gu (h16: silu(gate) up), apart the attention splits
     float *x, *xa, *qkvg, *o, *part, *gu, *apart, *logits, *am;
     __half *xa16, *o16, *h16;
+    uint8_t* embq = nullptr;   // this card's Q4_K embedding rows of the chunk
     Xch X{};
     XchF XF{};         // the windows' exchange (floats, drafter)
     XchF XF16{};       // the main model windows' exchange (f16)
@@ -148,11 +177,13 @@ struct Card {
     cudaStream_t st2{};             // reading's copies of a split product
     cudaEvent_t evg[4] = {};        // a split product's part done
     // reading in two halves (MG_HALVES): the second half's stream, a copy stream and events a half
-    cudaStream_t hs[2] = {}, hc[2] = {};
-    cudaEvent_t hx[2][XSLOTS] = {}, hp[2] = {}, hk[2] = {};
-    cudaEvent_t hev[2][4] = {};   // chunked half exchange: part h done
-    unsigned hj[2] = {};
+    cudaStream_t hs[4] = {}, hc[4] = {};
+    cudaEvent_t hx[4][XSLOTS] = {}, hp[4] = {}, hk[4] = {};
+    cudaEvent_t hev[4][4] = {};   // chunked half exchange: part h done
+    cudaEvent_t hkK[4] = {}, hkend[4] = {}, hkstart = nullptr;
+    unsigned hj[4] = {};
     LrX lx{};                       // k_lr's prepared vectors, WMAX tokens (MG_LR)
+    int kvf_cap = 0, kvf_upto = 0;  // decode f16 K/V cache capacity (rows) and filled prefix (global layers)
     float* wfeat = nullptr;         // with a drafter: the last window's features [T][5][N] (f32)
     __half* rfeat = nullptr;        // the last read chunk's [T][5][N] (f16)
     size_t vram = 0;
@@ -303,11 +334,13 @@ static void load_card(Model& M, int c) {
     const size_t T = std::max((size_t) M.tmax, (size_t) WMAX * 6);   // (a window's column parts lie in the chunk's buffers)
     K.x = falloc(K, T * N), K.xa = falloc(K, T * N), K.qkvg = falloc(K, T * QKVG), K.o = falloc(K, T * QC), K.part = falloc(K, T * N);
     K.gu = falloc(K, T * 2 * FFC), K.apart = falloc(K, M.apart_floats()), K.logits = falloc(K, (size_t) (g_il ? WMAX : 1) * VH), K.am = falloc(K, 4 * WMAX);
+    K.rope_tab = falloc(K, (size_t) WMAX * 2 * HD);
     if (g_il) {
         K.lx.xh = (uint4*) dalloc(K, (size_t) WMAX * NBD * 32 * 16);
         K.lx.ssn = falloc(K, (size_t) WMAX * NBD * 8), K.lx.un = falloc(K, WMAX);
     }
     K.xa16 = halloc(K, (T + 128) * N), K.o16 = halloc(K, (T + 128) * QC), K.h16 = halloc(K, (T + 128) * FFC);   // + 128: k_gemm3 reads whole tiles
+    K.embq = (uint8_t*) dalloc(K, (size_t) M.tmax * NBN * QB);
     K.dtok = (int*) dalloc(K, 64);
     K.dinbox = falloc(K, (size_t) XSLOTS * T * N);
     K.part16 = halloc(K, (size_t) T * N);
@@ -318,22 +351,45 @@ static void load_card(Model& M, int c) {
         const int lr_env = env("MG_LR") ? std::atoi(env("MG_LR")) : 1;
         const int lastkv_env = env("MG_LASTKV") ? std::atoi(env("MG_LASTKV")) : 1;
         const int xdma_env = env("MG_XDMA") ? std::atoi(env("MG_XDMA")) : 1;
+        const int nh_env = env("MG_NHALV") ? std::max(2, std::min(4, std::atoi(env("MG_NHALV")))) : 2;
         if (fa_env == 3 && halves_env > 0 && lr_env && lastkv_env && xdma_env)
-            for (int s = 0; s < 2; ++s)
+            for (int s = 0; s < nh_env; ++s)
                 for (int kv = 0; kv < 2; ++kv) K.kv16[s][kv] = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
+        if (fa_env == 3 && halves_env > 0 && lr_env && lastkv_env && xdma_env) {
+            const int cap = (M.ctx / 4) & ~127;
+            if (cap >= 128 && K.kv16[0][0]) {
+                K.kvf_cap = cap;
+                int g = 0;
+                for (int il = 0; il < NL; ++il) {
+                    Layer& L = K.L[(size_t) il];
+                    if (L.swa) continue;
+                    for (int kv = 0; kv < 2; ++kv) {
+                        const int idx = 2 * g + kv, b = idx / 4, sub = idx % 4;
+                        __half* ptr = K.kv16[b / 2][b % 2] + (size_t) sub * cap * HD;
+                        if (kv) L.vc = ptr; else L.kc = ptr;
+                    }
+                    ++g;
+                }
+            }
+        }
     }
     for (auto& e : K.evx) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     for (auto& e : K.evg) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&K.st2, cudaStreamNonBlocking));
     K.hs[0] = K.st, K.hc[0] = K.st2;
-    CK(cudaStreamCreateWithFlags(&K.hs[1], cudaStreamNonBlocking));
-    CK(cudaStreamCreateWithFlags(&K.hc[1], cudaStreamNonBlocking));
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 1; s < 4; ++s) {
+        CK(cudaStreamCreateWithFlags(&K.hs[s], cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&K.hc[s], cudaStreamNonBlocking));
+    }
+    for (int s = 0; s < 4; ++s) {
         for (auto& e : K.hx[s]) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         for (auto& e : K.hev[s]) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&K.hp[s], cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&K.hk[s], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&K.hkK[s], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&K.hkend[s], cudaEventDisableTiming));
     }
+    CK(cudaEventCreateWithFlags(&K.hkstart, cudaEventDisableTiming));
     CK(cudaHostAlloc((void**) &K.htok, 64, cudaHostAllocPortable));
 }
 static void setup_xch(Model& M) {
@@ -493,17 +549,21 @@ struct Engine {
     Model& M;
     std::vector<q4e::Image> imgs;   // the current request's pictures (GENI): a token >= q4e::IMAGE_TOK takes its row from here (22 Dec)
     float* hemb = nullptr;   // page-locked: the chunk's embeddings
+    uint8_t* hembq = nullptr;   // page-locked: the chunk's Q4_K embedding rows (fast path)
+    bool embq = false;
     float* hlog = nullptr;   // page-locked: both halves of the logits
     float* hfeat = nullptr;  // page-locked, --feat only: [5 taps][T][N] of the last chunk
     static constexpr int FEAT_L[5] = {2, 14, 26, 38, 50};
     float* am[NC] = {};
     explicit Engine(Model& m) : M(m) {
         CK(cudaHostAlloc((void**) &hemb, (size_t) M.tmax * N * 4, cudaHostAllocPortable));
+        CK(cudaHostAlloc((void**) &hembq, (size_t) M.tmax * NBN * QB, cudaHostAllocPortable));
         CK(cudaHostAlloc((void**) &hlog, (size_t) VOCAB * 4, cudaHostAllocPortable));
         for (int c = 0; c < NC; ++c) CK(cudaHostAlloc((void**) &am[c], 8 * WMAX, cudaHostAllocPortable));
         setup_cfg();
     }
     void set_emb(const int* toks, int T, int pos0 = 0) {
+        embq = false;
         for (int t = 0; t < T; ++t) {
             float* d = hemb + (size_t) t * N;
             if (toks[t] >= q4e::IMAGE_TOK) {   // a picture cell: the encoder's row for this absolute position
@@ -520,6 +580,15 @@ struct Engine {
             if (toks[t] < 0 || toks[t] >= VOCAB) throw std::runtime_error("mg: token " + std::to_string(toks[t]) + " outside the vocabulary");
             deq_q4k_row(M.embd + (size_t) toks[t] * NBN * QB, NBN, d);
         }
+    }
+    bool set_emb_q(const int* toks, int T) {   // Q4_K rows to the pinned buffer; false when a picture row is needed
+        if (!g_il) return false;
+        for (int t = 0; t < T; ++t)
+            if (toks[t] < 0 || toks[t] >= q4e::IMAGE_TOK || toks[t] >= VOCAB) return false;
+        for (int t = 0; t < T; ++t)
+            std::memcpy(hembq + (size_t) t * NBN * QB, M.embd + (size_t) toks[t] * NBN * QB, (size_t) NBN * QB);
+        embq = true;
+        return true;
     }
     struct MvCfg {
         int wpb, rpw, dt;   // warps a block, rows a warp, the dot (0: u8x4, 1: 128 + q, 2: f16 products)
@@ -543,7 +612,7 @@ struct Engine {
         static const char* kn[KINDS] = {"QKV", "O", "GU", "D", "HEAD", "D2KV", "D2FC"};
         for (int t = 1; t <= WMAX; ++t) {
             static const LrCfg a = {1, 8, 8}, b = {1, 4, 8}, d = {2, 8, 8}, e = {2, 4, 4}, f = {1, 2, 4};
-            static const LrCfg best[5][WMAX] = {{a, b, a, a, d, d, d, d}, {b, e, a, a, a, d, a, d}, {d, d, b, f, a, d, d, d}, {a, b, b, d, a, d, d, d}, {a, b, d, d, d, d, d, d}};
+            static const LrCfg best[5][WMAX] = {{a, b, a, a, d, d, d, d}, {b, e, a, a, a, d, a, d}, {d, d, a, a, a, d, d, d}, {a, b, b, a, a, d, d, d}, {a, f, b, d, d, d, d, d}};
             for (int k = 0; k < 5; ++k) lcfg[k][t] = best[k][t - 1];
             lcfg[D2KVK][t] = LrCfg{1, 2, 4}, lcfg[D2FCK][t] = LrCfg{1, 4, 4};
             for (int k = 0; k < KINDS; ++k)
@@ -621,24 +690,26 @@ struct Engine {
         }
     }
     LrCfg lcfg[KINDS][WMAX + 1];
-    void lr_T(Card& K, Kind kd, const Mat& m, const LrX& lx, int T, float* y, int ldy) {
+    void lr_T(Card& K, Kind kd, const Mat& m, const LrX& lx, int T, float* y, int ldy, int sgo = 0) {
         const LrCfg f = lcfg[kd][T];
+        const int sg = sgo ? sgo : seg[kd];
         switch (T) {
-            case 1: lr_go<1>(K, m, lx, y, ldy, f, seg[kd]); break;
-            case 2: lr_go<2>(K, m, lx, y, ldy, f, seg[kd]); break;
-            case 3: lr_go<3>(K, m, lx, y, ldy, f, seg[kd]); break;
-            case 4: lr_go<4>(K, m, lx, y, ldy, f, seg[kd]); break;
-            case 5: lr_go<5>(K, m, lx, y, ldy, f, seg[kd]); break;
-            case 6: lr_go<6>(K, m, lx, y, ldy, f, seg[kd]); break;
-            case 7: lr_go<7>(K, m, lx, y, ldy, f, seg[kd]); break;
-            default: lr_go<8>(K, m, lx, y, ldy, f, seg[kd]); break;
+            case 1: lr_go<1>(K, m, lx, y, ldy, f, sg); break;
+            case 2: lr_go<2>(K, m, lx, y, ldy, f, sg); break;
+            case 3: lr_go<3>(K, m, lx, y, ldy, f, sg); break;
+            case 4: lr_go<4>(K, m, lx, y, ldy, f, sg); break;
+            case 5: lr_go<5>(K, m, lx, y, ldy, f, sg); break;
+            case 6: lr_go<6>(K, m, lx, y, ldy, f, sg); break;
+            case 7: lr_go<7>(K, m, lx, y, ldy, f, sg); break;
+            default: lr_go<8>(K, m, lx, y, ldy, f, sg); break;
         }
     }
     // y: seg[kd] parts of T rows, T ldy floats apart; x may come in xseg parts itself (T stride apart)
-    template <int STG>
-    void lr(Card& K, Kind kd, const Mat& m, const float* x, int stride, int T, float* y, int ldy) {
-        k_lrprep<STG, NBD, STG ? SG_GU : 1><<<T, 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride);
-        lr_T(K, kd, m, K.lx, T, y, ldy);
+    template <int STG, int NS = 0>
+    void lr(Card& K, Kind kd, const Mat& m, const float* x, int stride, int T, float* y, int ldy, int sgo = 0) {
+        constexpr int NSEL = NS ? NS : SG_GU;
+        k_lrprep<STG, NBD, STG ? NSEL : 1><<<T, 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride);
+        lr_T(K, kd, m, K.lx, T, y, ldy, sgo);
     }
     // a window: T tokens at pos0 .. (embeddings in hemb), every row's logits and argmax. Each token's operations are its own whatever T
     // MG_WATTN=1 (default, 21 Dec): the window's attention by k_wattn. Splits of G tiles of 128 positions: G doubles with the depth of the
@@ -651,26 +722,46 @@ struct Engine {
         (void) lo;
         return G;
     }
-    void window_attn(Card& K, const Layer& L, int pos0, int T, int win, float scale) {
+    void window_attn(Card& K, const Layer& L, int pos0, int T, int win, float scale, bool kvf) {
         for (int a = 0; a < T;) {
             const int G = tiles_of(pos0 + a, win);
             int b = a + 1;
             while (b < T && tiles_of(pos0 + b, win) == G) ++b;
             const int n = b - a, first = pos0 + a, last = pos0 + b - 1, lo = win > 0 ? std::max(0, first - win + 1) : 0;
             const int zb = lo / (G * WT), S = last / (G * WT) - zb + 1;
-            const dim3 g4(S, 4), g8(S, 8);
+            const dim3 g2(2, S);
+            const dim3 g4(4, S), g8(8, S);
             float* part = K.apart;
             const float* q = K.qkvg + (size_t) a * QKVG;
             if (L.q8) {
-                if (n == 1) k_wattn<1, 4, false, true><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
-                else if (n == 2) k_wattn<2, 4, false, true><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
-                else if (n <= 4) k_wattn<4, 2, false, true><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
-                else k_wattn<8, 2, false, true><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                if (kvf) {
+                    const void* Kc = (const void*) L.kc;
+                    const void* Vc = (const void*) L.vc;
+                    const int cap = K.kvf_cap;
+                    if (n == 1) {
+                        if (S >= K.sms) k_wattn<1, 16, false, 2><<<dim3(1, S), WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                        else if (2 * S >= K.sms) k_wattn<1, 8, false, 2><<<g2, WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                        else k_wattn<1, 4, false, 2><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                    } else if (n == 2) {
+                        if (2 * S >= K.sms) k_wattn<2, 8, false, 2><<<g2, WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                        else k_wattn<2, 4, false, 2><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                    } else if (n <= 4) {
+                        if (4 * S >= K.sms) k_wattn<4, 4, false, 2><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                        else k_wattn<4, 2, false, 2><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                    } else {
+                        k_wattn<8, 2, false, 2><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, Kc, Vc, cap, first, win, zb, G, S, scale, part);
+                    }
+                } else {
+                    if (n == 1) k_wattn<1, 4, false, 1><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                    else if (n == 2) k_wattn<2, 4, false, 1><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                    else if (n <= 4) k_wattn<4, 2, false, 1><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                    else k_wattn<8, 2, false, 1><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                }
             } else {
-                if (n == 1) k_wattn<1, 4, false, false><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
-                else if (n == 2) k_wattn<2, 4, false, false><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
-                else if (n <= 4) k_wattn<4, 2, false, false><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
-                else k_wattn<8, 2, false, false><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                if (n == 1) k_wattn<1, 4, false, 0><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                else if (n == 2) k_wattn<2, 4, false, 0><<<g4, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                else if (n <= 4) k_wattn<4, 2, false, 0><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
+                else k_wattn<8, 2, false, 0><<<g8, WT, 0, K.st>>>(q, QKVG, 0, n, L.K, L.V, L.cap, first, win, zb, G, S, scale, part);
             }
             k_attn_comb<<<dim3(n, QHC), HD, 0, K.st>>>(part, S, q, QKVG, K.o + (size_t) a * QC, nullptr, L.q8);
             a = b;
@@ -695,16 +786,27 @@ struct Engine {
         k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
         k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, K.xa, nullptr, N, EPS);
         k_lrprep<0><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
+        k_rope_tab<<<T, HD, 0, K.st>>>(K.rope_tab, pos0, M.rope_base);
+        const bool kvf = K.kvf_cap > 0 && pos0 + T <= K.kvf_cap;
+        int kvf_lo = 0;
+        if (kvf) {
+            kvf_lo = (K.kvf_upto == 0 || pos0 > K.kvf_upto) ? 0 : pos0;
+            K.kvf_upto = std::max(K.kvf_upto, pos0 + T);
+        }
         for (int il = 0; il < NL; ++il) {
             Layer& L = K.L[(size_t) il];
             if (K.wfeat)   // the drafter's features (mg_draft.cuh)
                 for (int k = 0; k < 5; ++k)
                     if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat + (size_t) wfrow * D2FC, nullptr);
             lr_T(K, QKV, L.qkvg, K.lx, T, K.qkvg, QKVG);   // (its vector: made by the join before)
-            k_qkw<<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, (size_t) T * QKVG, L.q8);
+            k_qkw<<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, K.rope_tab, L.K, L.V, L.cap, (size_t) T * QKVG, L.q8);
+            if (kvf && !L.swa) {
+                const int hi = pos0 + T;
+                k_kvcache<<<cdiv((hi - kvf_lo) * 16, 256), 256, 0, K.st>>>(L.K, L.V, L.kc, L.vc, kvf_lo, hi);
+            }
             const int win = L.swa ? M.swa_window : 0, last = pos0 + T - 1;
             if (wattn) {
-                window_attn(K, L, pos0, T, win, scale);
+                window_attn(K, L, pos0, T, win, scale, kvf);
             } else {
                 const int S = std::max(1, std::min(112, cdiv(last - (win > 0 ? std::max(0, last - win + 1) : 0) + 1, AT)));
                 k_attn_part<1, 4><<<dim3(S, T, 4), AT, 0, K.st>>>(K.qkvg, QKVG, T, L.K, L.V, L.cap, pos0, win, S, scale, K.apart, nullptr);
@@ -846,13 +948,13 @@ struct Engine {
     // token as in one piece, so the same bits
     int halves = env("MG_HALVES") ? std::atoi(env("MG_HALVES")) : 1;
     int hsplit = env("MG_HSPLIT") ? std::max(1, std::min(4, std::atoi(env("MG_HSPLIT")))) : 2;
-    std::atomic<unsigned> hrec[NC][2] = {};
+    std::atomic<unsigned> hrec[NC][4] = {};
     void half_join(Card& K, int c, int s, int t0, int n, const Mat& W, const __half* X, const float* pw, const float* wn) {
         Card& O = M.cards[1 - c];
         const unsigned k = K.hj[s]++;
         const size_t row = (size_t) t0 * N, off = (size_t) (k % XSLOTS) * M.tmax * N + row;
         cudaStream_t st = K.hs[s], cp = K.hc[s];
-        const int H = std::min(hsplit, cdiv(n, 64));
+        const int H = std::min(hsplit, cdiv(n, 128));
         if (H > 1) {
             const int part = cdiv(cdiv(n, 64), H) * 64, ldx = W.nb * QK;
             int h = 0;
@@ -884,17 +986,32 @@ struct Engine {
     }
     void enqueue_halves(int c, int pos0, int T, int need) {
         Card& K = M.cards[c];
-        const int h = cdiv(T, 256) * 128, at[2] = {0, h}, cnt[2] = {h, T - h};
+        static const int nhe = env("MG_NHALV") ? std::max(2, std::min(4, std::atoi(env("MG_NHALV")))) : 2;
+        const int nh = std::min(nhe, cdiv(T, 128));
+        int at[4] = {}, cnt[4] = {};
+        {
+            const int nseg = cdiv(T, 128), base = nseg / nh, rem = nseg % nh;
+            int pos = 0;
+            for (int s = 0; s < nh; ++s) {
+                const int pieces = base + (s < rem ? 1 : 0);
+                int next = pos + pieces * 128;
+                if (s == nh - 1 || next > T) next = T;
+                at[s] = pos, cnt[s] = next - pos, pos = next;
+            }
+        }
         const float scale = 1.f / sqrtf((float) HD);
-        CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
+        if (embq) {
+            CK(cudaMemcpyAsync(K.embq, hembq, (size_t) T * NBN * QB, cudaMemcpyHostToDevice, K.st));
+            k_emb_deq<<<T, 256, 0, K.st>>>(K.embq, K.xa, T);
+        } else CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
         k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
         k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, nullptr, K.xa16, N, EPS);
-        CK(cudaEventRecord(K.hk[1], K.st));
-        CK(cudaStreamWaitEvent(K.hs[1], K.hk[1], 0));
+        CK(cudaEventRecord(K.hkstart, K.st));
+        for (int s = 1; s < nh; ++s) CK(cudaStreamWaitEvent(K.hs[s], K.hkstart, 0));
         for (int il = 0; il + 1 < NL; ++il) {
             Layer& L = K.L[(size_t) il];
             const int win = L.swa ? M.swa_window : 0;
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < nh; ++s) {
                 const int t0 = at[s], n = cnt[s];
                 cudaStream_t st = K.hs[s];
                 float *x = K.x + (size_t) t0 * N, *qk = K.qkvg + (size_t) t0 * QKVG;
@@ -904,8 +1021,8 @@ struct Engine {
                         if (FEAT_L[k] == il) k_d2_feat<<<cdiv(n * N, 256), 256, 0, st>>>(x, n, k, nullptr, K.rfeat + (size_t) t0 * 5 * N);
                 gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, xh, n, qk, QKVG, st);
                 k_qk<<<dim3(QHC + 1, n), HD, 0, st>>>(qk, QKVG, L.qn, L.kn, pos0 + t0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, nullptr, 0, L.q8);
-                if (s == 0) CK(cudaEventRecord(K.hk[0], st));
-                else CK(cudaStreamWaitEvent(st, K.hk[0], 0));
+                CK(cudaEventRecord(K.hkK[s], st));
+                for (int t = 0; t < s; ++t) CK(cudaStreamWaitEvent(st, K.hkK[t], 0));
                 if (L.q8 && fa == 3 && K.kv16[s][0]) {
                     const int rows = pos0 + t0 + n;
                     k_kvq16<<<(rows + 15) / 16, 256, 0, st>>>(L.K, L.V, K.kv16[s][0], K.kv16[s][1], rows);
@@ -918,7 +1035,7 @@ struct Engine {
                 }
                 half_join(K, c, s, t0, n, L.o, o, L.pa, L.fn);
             }
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < nh; ++s) {
                 const int t0 = at[s], n = cnt[s];
                 float* gu = K.gu + (size_t) t0 * 2 * FFC;
                 __half* h16 = K.h16 + (size_t) t0 * FFC;
@@ -927,19 +1044,22 @@ struct Engine {
                 half_join(K, c, s, t0, n, L.fd, h16, L.pf, K.L[(size_t) il + 1].an);
             }
         }
-        CK(cudaEventRecord(K.hk[1], K.hs[1]));
-        CK(cudaStreamWaitEvent(K.st, K.hk[1], 0));
+        for (int s = 0; s < nh; ++s) CK(cudaEventRecord(K.hkend[s], K.hs[s]));
+        for (int s = 1; s < nh; ++s) CK(cudaStreamWaitEvent(K.st, K.hkend[s], 0));
         last_layer(K, c, K.L[NL - 1], pos0, T, need);
         if (need < T) head(K, T - 1, false);
     }
     void enqueue(int c, int pos0, int T, const int* dtok, int need = -1) {
-        if (halves && T >= 512 && g_il && xdma && fa && lastkv && !hfeat) {
+        if (halves && T >= 256 && g_il && xdma && fa && lastkv && !hfeat) {
             enqueue_halves(c, pos0, T, need < 0 ? T - 1 : need);
             return;
         }
         Card& K = M.cards[c];
         const bool one = T == 1;
-        CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
+        if (embq) {
+            CK(cudaMemcpyAsync(K.embq, hembq, (size_t) T * NBN * QB, cudaMemcpyHostToDevice, K.st));
+            k_emb_deq<<<T, 256, 0, K.st>>>(K.embq, K.xa, T);
+        } else CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
         k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
         k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, one ? K.xa : nullptr, one ? nullptr : K.xa16, N, EPS);
         for (int il = 0; il < NL; ++il) {
@@ -1059,6 +1179,9 @@ struct Engine {
         std::memcpy(&i0, &am[0][1], 4), std::memcpy(&i1, &am[1][1], 4);
         return am[0][0] >= am[1][0] ? i0 : i1;
     }
+    void kvf_invalidate() {
+        for (int c = 0; c < NC; ++c) M.cards[c].kvf_upto = 0;
+    }
     // T tokens at pos0 .. through both cards; returns the argmax after the last. flog: the logits of tokens dump_lo .. T - 1 appended
     int run(const int* toks, int T, int pos0, int dump_lo = -1, std::FILE* flog = nullptr, bool final = true) {   // final false: a chunk before the last, returns -1
         if (T < 1 || T > M.tmax) throw std::runtime_error("mg: a chunk of " + std::to_string(T) + " tokens");
@@ -1068,7 +1191,8 @@ struct Engine {
             runw(toks, 1, pos0, &nx, dump_lo >= 0 ? flog : nullptr);
             return nx;
         }
-        set_emb(toks, T, pos0);
+        kvf_invalidate();
+        if (!set_emb_q(toks, T)) set_emb(toks, T, pos0);
         const int need = dump_lo >= 0 ? std::max(0, dump_lo) : final ? T - 1 : T;
         g_pool.both([&](int c) { forward(c, pos0, T, need); });
         if (need >= T) return -1;
@@ -1234,6 +1358,7 @@ struct MgServe : q4e::ServeEngine {
                 toks.clear(), hi = 0;
                 if (dr) dr->rewound(0);
             }
+            E.kvf_invalidate();
             return;
         }
         if (b < 0) return;
@@ -1245,6 +1370,7 @@ struct MgServe : q4e::ServeEngine {
         toks = std::move(v.toks), snaps = std::move(v.snaps), nprompt = 0;
         for (int c = 0; c < NC; ++c) pk.pool.put(v.kv[c]);
         pk.restore(snaps.back()), hi = snaps.back().hi;
+        E.kvf_invalidate();
         std::fprintf(stderr, "mg serve: a conversation of %d tokens back from RAM in %.0f ms (%d shared)\n", (int) toks.size(), (now_s() - t0) * 1e3, bs);
     }
     MgServe(Model& m, Engine& e, Drafter* d = nullptr) : M(m), E(e), hl((size_t) VOCAB), dr(d), pk(m, d) {}
@@ -1275,6 +1401,7 @@ struct MgServe : q4e::ServeEngine {
         log_toks();
         const int L = (int) toks.size();
         if (p >= L) return L;
+        E.kvf_invalidate();
         const int cap = std::min(M.ctx, M.swa_window + M.tmax);
         const int slack = cap - M.swa_window;
         int kept = (cap >= M.ctx || hi - p <= slack) ? p : 0;

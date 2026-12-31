@@ -777,21 +777,31 @@ __global__ void __launch_bounds__(FT) k_fa(const float* __restrict__ qkvg, int s
 // same sums in the same order as before
 __global__ void __launch_bounds__(HD) k_attn_comb(const float* __restrict__ part, int S, const float* __restrict__ qkvg, int stride,
                                                   float* __restrict__ o, __half* __restrict__ o16, int rot = 0) {
-    __shared__ float sm_[HD], sl_[HD], sv_[HD];
+    __shared__ float sm_[HD], sl_[HD], sv_[HD], wz_[HD];
+    __shared__ float msh, lsh;
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float* pp = part + ((size_t) t * S * QHC + h) * APART;
     if (d < S) sm_[d] = pp[(size_t) d * QHC * APART], sl_[d] = pp[(size_t) d * QHC * APART + 1];
     __syncthreads();
-    float M = -INFINITY;
-    for (int z = 0; z < S; ++z) M = fmaxf(M, sm_[z]);
-    float l = 0.f, a = 0.f;
-    for (int z = 0; z < S; ++z) {
-        if (sl_[z] == 0.f) continue;
-        const float w = expf(sm_[z] - M);
-        l = fmaf(w, sl_[z], l);
-        a = fmaf(w, pp[(size_t) z * QHC * APART + 2 + d], a);
+    if (d == 0) {
+        float M = -INFINITY;
+        for (int z = 0; z < S; ++z) M = fmaxf(M, sm_[z]);
+        msh = M;
     }
-    a /= l;
+    __syncthreads();
+    if (d < S) wz_[d] = expf(sm_[d] - msh);
+    __syncthreads();
+    if (d == 0) {
+        float l = 0.f;
+        for (int z = 0; z < S; ++z)
+            if (sl_[z] != 0.f) l = fmaf(wz_[z], sl_[z], l);
+        lsh = l;
+    }
+    __syncthreads();
+    float a = 0.f;
+    for (int z = 0; z < S; ++z)
+        if (sl_[z] != 0.f) a = fmaf(wz_[z], pp[(size_t) z * QHC * APART + 2 + d], a);
+    a /= lsh;
     if (qkvg) {
         if (rot) {
             sv_[d] = a;
