@@ -341,7 +341,10 @@ struct Drafter {
     }
     // up to k drafts after the anchor (the pending token at P)
     int draft(int anchor, int P, int k, int* out) {
-        if (k <= 0 || P + R > M.ctx || inj_hi + pend != P || (off > 0 && !all)) return 0;
+        if (k <= 0) return 0;
+        const int R0 = R;
+        R = std::min(R, std::max(2, k + 1));   // the block only needs the anchor plus k drafts
+        if (P + R > M.ctx || inj_hi + pend != P || (off > 0 && !all)) { R = R0; return 0; }
         const double t0 = now_s();
         k = std::min(k, R - 1);
         deq_q4k_row(M.embd + (size_t) anchor * NBN * QB, NBN, hx);
@@ -402,6 +405,7 @@ struct Drafter {
         last_d = (now_s() - t0) * 1e3, last_nd = nd;
         t_draft += now_s() - t0;
         ++rounds, offered += nd;
+        R = R0;
         return nd;
     }
 };

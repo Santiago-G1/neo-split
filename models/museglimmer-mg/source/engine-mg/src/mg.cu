@@ -772,6 +772,7 @@ struct Engine {
         const size_t ss = (size_t) T * N;
         const unsigned k = K.jk++;
         if (xw == 4) k_joinp<4, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
+        else if (xw == 2 && (T == 3 || T == 4)) k_joinp16<SG_O, true><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF16, k, K.c, K.x, pw, wn, K.lx);
         else if (xw == 2) k_joinp16<SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF16, k, K.c, K.x, pw, wn, K.lx);
         else k_joinp<1, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
     }

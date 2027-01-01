@@ -306,13 +306,77 @@ __device__ __forceinline__ void x_recv16_4(float* recv, size_t at64, float* o) {
     const float2 b = __half22float2(as_h2((uint32_t) (w >> 32)));
     o[0] = a.x; o[1] = a.y; o[2] = b.x; o[3] = b.y;
 }
+// int8 version of the window exchange: one f32 scale per 32 values (8 lanes), 4 bytes of data per thread
+constexpr size_t X8_DATA = (size_t) XSLOTS * WMAXB * N / 2;   // 4-byte words: after the f16 area (bytes 0..212991)
+constexpr size_t X8_SCALE = X8_DATA + (size_t) XSLOTS * WMAXB * (N / 4);
+__device__ __forceinline__ void x_send8_4(float* send, size_t at64, const float* v) {
+    const unsigned lane = threadIdx.x & 31;
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+    const float sc = m > 0.f ? m / 127.f : 0.f;
+    unsigned w = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int q = sc > 0.f ? __float2int_rn(v[k] / sc) : 0;
+        q = max(-127, min(127, q));
+        w |= ((unsigned) (q + 127)) << (8 * k);
+    }
+    ((unsigned*) send)[X8_DATA + at64] = w;
+    if ((lane & 7) == 0) ((float*) send)[X8_SCALE + (at64 >> 3)] = sc;
+}
+__device__ __forceinline__ void x_recv8_4(float* recv, size_t at64, float* o) {
+    const unsigned lane = threadIdx.x & 31;
+    volatile unsigned* qd = (volatile unsigned*) recv + X8_DATA + at64;
+    unsigned w = qd[0];
+    const long long t0 = clock64();
+    while (w == XNIL16) {
+        w = qd[0];
+        if (clock64() - t0 > 30000000000LL) {
+            printf("mg: window int8 exchange waits too long\n");
+            __trap();
+        }
+    }
+    qd[0] = ~0u;
+    float sc = 0.f;
+    if ((lane & 7) == 0) {
+        volatile unsigned* qs = (volatile unsigned*) recv + X8_SCALE + (at64 >> 3);
+        unsigned sw = qs[0];
+        while (sw == XNIL16) {
+            sw = qs[0];
+            if (clock64() - t0 > 30000000000LL) {
+                printf("mg: window int8 exchange scale waits too long\n");
+                __trap();
+            }
+        }
+        qs[0] = ~0u;
+        sc = __uint_as_float(sw);
+    }
+    sc = __shfl_sync(0xffffffffu, sc, lane & ~7u);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) o[k] = (float) ((int) ((w >> (8 * k)) & 0xff) - 127) * sc;
+}
+__device__ __forceinline__ void x_recv8_sh(float* recv, size_t at64, float* o, float sc) {
+    volatile unsigned* qd = (volatile unsigned*) recv + X8_DATA + at64;
+    unsigned w = qd[0];
+    const long long t0 = clock64();
+    while (w == XNIL16) {
+        w = qd[0];
+        if (clock64() - t0 > 30000000000LL) { printf("mg: window int8 data waits too long\n"); __trap(); }
+    }
+    qd[0] = ~0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) o[k] = (float) ((int) ((w >> (8 * k)) & 0xff) - 127) * sc;
+}
 // f16 version of k_joinp (default MG_XW=2): four floats a 64-bit store (two half2 words).
-template <int NSEG>
+template <int NSEG, bool I8 = false>
 __global__ void __launch_bounds__(1024) k_joinp16(const float* __restrict__ part, size_t ss, XchF X, unsigned k, int c,
                                                  float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn, LrX P) {
     constexpr int W = 4, J = 2;
     __shared__ float red[32];
     __shared__ __align__(16) float sx[N];
+    __shared__ float ssc[I8 ? (N / 32) : 1];
     const int t = blockIdx.x, u = threadIdx.x;
     const size_t row = (size_t) t * N;
     const size_t slot = (size_t) (k % XSLOTS) * WMAXB * (N / 4) + (size_t) t * (N / 4);
@@ -340,14 +404,30 @@ __global__ void __launch_bounds__(1024) k_joinp16(const float* __restrict__ part
             for (int s = 1; s < NSEG; ++s) a += p[s][j][w];
             v[j][w] = a;
         }
-        x_send16_4(X.send, slot + (size_t) i / 4, v[j]);
+        if constexpr (I8) x_send8_4(X.send, slot + (size_t) i / 4, v[j]);
+        else x_send16_4(X.send, slot + (size_t) i / 4, v[j]);
+    }
+    if constexpr (I8) {
+        if (u < N / 32) {
+            volatile unsigned* qs = (volatile unsigned*) X.recv + X8_SCALE + (size_t) ((k % XSLOTS) * WMAXB + t) * (N / 32) + u;
+            unsigned sw = qs[0];
+            const long long ts = clock64();
+            while (sw == XNIL16) {
+                sw = qs[0];
+                if (clock64() - ts > 30000000000LL) { printf("mg: window int8 scale waits too long\n"); __trap(); }
+            }
+            qs[0] = ~0u;
+            ssc[u] = __uint_as_float(sw);
+        }
+        __syncthreads();
     }
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const int i = W * (u + 1024 * j);
         if (i >= N) continue;
         float o[W];
-        x_recv16_4(X.recv, slot + (size_t) i / 4, o);
+        if constexpr (I8) x_recv8_sh(X.recv, slot + (size_t) i / 4, o, ssc[i >> 5]);
+        else x_recv16_4(X.recv, slot + (size_t) i / 4, o);
 #pragma unroll
         for (int w = 0; w < W; ++w) {
             v[j][w] = c == 0 ? v[j][w] + o[w] : o[w] + v[j][w];
