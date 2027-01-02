@@ -7,6 +7,8 @@ After=network.target
 
 [Service]
 Type=simple
+ExecStartPre=/bin/bash -c 'mkdir -p /run/mg-vis-ram && (mountpoint -q /run/mg-vis-ram || mount -t ramfs ramfs /run/mg-vis-ram)'
+ExecStopPost=/bin/bash -c 'umount /run/mg-vis-ram 2>/dev/null || true'
 WorkingDirectory=/root/neo/Project-Neo/models/museglimmer-mg/server
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONPATH=/opt/llama.cpp/gguf-py
@@ -19,7 +21,8 @@ Environment=MG_SPEC=7
 Environment=MG_D2_BF16=1
 Environment=Q4E_SPEC_LONG=3
 Environment=Q4E_SPEC_AT=16384
-ExecStart=/root/neo/venv/bin/python /root/neo/Project-Neo/models/museglimmer-mg/server/mg_server.py --model /opt/muse-models/Muse-Glimmer-1.5-30B-abliterated-UD-Q4_K_XL.gguf --drafter /opt/muse-models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --mmproj /opt/muse-models/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --engine /root/neo/Project-Neo/models/museglimmer-mg/bin/mg --tok /root/neo/Project-Neo/models/museglimmer-mg/bin/m5n_tok --vis-gpu-borrow 0 --alias Muse-Glimmer-1.5-30B --host 0.0.0.0 --port 8090 -c 1048576
+Environment=MG_VIS_RAM=/run/mg-vis-ram
+ExecStart=/root/neo/venv/bin/python /root/neo/Project-Neo/models/museglimmer-mg/server/mg_server.py --model /opt/muse-models/Muse-Glimmer-1.5-30B-abliterated-UD-Q4_K_XL.gguf --drafter /opt/muse-models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --mmproj /opt/muse-models/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --engine /root/neo/Project-Neo/models/museglimmer-mg/bin/mg --tok /root/neo/Project-Neo/models/museglimmer-mg/bin/m5n_tok --vis-gpu-borrow 0 --vis-pin --alias Muse-Glimmer-1.5-30B --host 0.0.0.0 --port 8090 -c 1048576
 Restart=no
 TimeoutStopSec=30
 
