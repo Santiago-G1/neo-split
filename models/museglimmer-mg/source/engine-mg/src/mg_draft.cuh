@@ -204,7 +204,9 @@ struct Drafter {
         const size_t ss = (size_t) T * N;
         const unsigned k = K.jk++;
         static const bool bf16 = [] { const char* v = std::getenv("MG_D2_BF16"); return v && std::atoi(v) != 0; }();
+        static const bool i8 = [] { const char* v = std::getenv("MG_D2_I8"); return !v || std::atoi(v) != 0; }();
         if (E.xw == 4) k_d2_joinp<4, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);
+        else if (E.xw == 2 && bf16 && i8) k_d2_joinp_i8<NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, k, K.c, dy, b, x, wn, xn);
         else if (E.xw == 2 && bf16) k_d2_joinp_bf16<NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, k, K.c, dy, b, x, wn, xn);
         else if (E.xw == 2) k_d2_joinp<2, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);
         else k_d2_joinp<1, NSEG><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, dy, b, x, wn, xn);

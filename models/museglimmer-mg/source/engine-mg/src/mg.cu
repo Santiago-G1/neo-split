@@ -673,6 +673,9 @@ struct Engine {
         if (key == 1204 || key == 1404 || key == 2808) return true;   // f, the drafter's fc, d
         if (key == 1808) return T != 2 && T != 6 && T != 8;           // a
         if (key == 1408) return T <= 3;                               // b
+        if (key == 1816) return T == 3;                               // w8 ts16 (QKV/Down T3)
+        if (key == 2816) return T == 3;                               // rl2 w8 ts16 (O T3)
+        if (key == 2616) return T == 4;                               // w16 ts16 (Down T4)
         return key == 2404 && T == 2;                                 // e
 #endif
     }
@@ -690,6 +693,7 @@ struct Engine {
         else throw std::runtime_error("mg: this k_lr is not built (MG_LR_ALL)");                                                              \
         break;
             MG_LR_CASE(1, 2, 4) MG_LR_CASE(1, 4, 4) MG_LR_CASE(2, 4, 4) MG_LR_CASE(1, 4, 8) MG_LR_CASE(1, 8, 8) MG_LR_CASE(2, 8, 8)
+            MG_LR_CASE(1, 8, 16) MG_LR_CASE(2, 8, 16) MG_LR_CASE(1, 16, 16)
 #undef MG_LR_CASE
             default: throw std::runtime_error("mg: no k_lr<" + std::to_string(f.rl) + ", " + std::to_string(f.wpb) + ", " + std::to_string(f.ts) + ">");
         }
@@ -713,7 +717,7 @@ struct Engine {
     template <int STG, int NS = 0>
     void lr(Card& K, Kind kd, const Mat& m, const float* x, int stride, int T, float* y, int ldy, int sgo = 0) {
         constexpr int NSEL = NS ? NS : SG_GU;
-        if constexpr (STG == 1 && NSEL == SG_GU && NS == 0) {
+        if constexpr (STG == 1) {
             const int B = std::min(8, std::max(1, K.sms / T));
             k_lrprep_split<STG, NBD, NSEL><<<dim3(B, T), 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride, K.lr_max, K.lr_bars);
         } else if (m.nb == 8) {
@@ -780,11 +784,11 @@ struct Engine {
         }
     }
     int xw = env("MG_XW") ? std::atoi(env("MG_XW")) : 2;   // floats a store of the windows' exchange (1: k_join's words)
-    void joinp(Card& K, int T, const float* pw, const float* wn) {
+    void joinp(Card& K, int T, const float* pw, const float* wn, int il = 0, int which = 0) {
         const size_t ss = (size_t) T * N;
         const unsigned k = K.jk++;
         if (xw == 4) k_joinp<4, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
-        else if (xw == 2 && (T == 3 || T == 4)) k_joinp16<SG_O, true><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF16, k, K.c, K.x, pw, wn, K.lx);
+        else if (xw == 2 && (T == 3 || T == 4) && !((il == NL - 4 || il == NL - 3) && which == 1)) k_joinp16<SG_O, true><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF16, k, K.c, K.x, pw, wn, K.lx);
         else if (xw == 2) k_joinp16<SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF16, k, K.c, K.x, pw, wn, K.lx);
         else k_joinp<1, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
     }
@@ -826,10 +830,10 @@ struct Engine {
                 k_attn_comb<<<dim3(T, QHC), HD, 0, K.st>>>(K.apart, S, K.qkvg, QKVG, K.o, nullptr, L.q8);
             }
             lr<0>(K, WO, L.o, K.o, QC, T, K.part, N);
-            joinp(K, T, L.pa, L.fn);
+            joinp(K, T, L.pa, L.fn, il, 0);
             lr_T(K, GU, L.gu, K.lx, T, K.gu, 2 * FFC);
             lr<1>(K, WD, L.fd, K.gu, 2 * FFC, T, K.part, N);
-            joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an);
+            joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an, il, 1);
         }
         lr_T(K, HEAD, K.out, K.lx, T, K.logits, VH);
         k_softcap<<<cdiv(T * VH, 256), 256, 0, K.st>>>(K.logits, T * VH, M.logit_scale, M.softcap);

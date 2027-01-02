@@ -217,9 +217,11 @@ __global__ void __launch_bounds__(1024) k_d2_joinp(const float* __restrict__ par
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const int i = W * (u + 1024 * j);
-        if (i < N)
-#pragma unroll
-            for (int w = 0; w < W; ++w) xn[row + i + w] = v[j][w] * sc * wn[i + w];
+        if (i < N) {
+            const float4 ww = *(const float4*) (wn + i);
+            *(float4*) (xn + row + i) = make_float4(v[j][0] * sc * ww.x, v[j][1] * sc * ww.y,
+                                                    v[j][2] * sc * ww.z, v[j][3] * sc * ww.w);
+        }
     }
 }
 
@@ -321,6 +323,127 @@ __global__ void __launch_bounds__(1024) k_d2_joinp_bf16(const float* __restrict_
         }
     }
 }
+// int8 version of k_d2_joinp_bf16: per-32 f32 scales (one per group of 8 lanes), int8 data in the low half of
+// the row's bf16 area and the scales at words [N/4, N/4 + N/32).
+__device__ __forceinline__ void d2_x_send8_4(float* send, size_t row32, size_t at32, const float* v,
+                                             float* ssc, unsigned bidx) {
+    const unsigned lane = threadIdx.x & 31;
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+    const float sc = m > 0.f ? m / 127.f : 0.f;
+    unsigned w = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int q = sc > 0.f ? __float2int_rn(v[k] / sc) : 0;
+        q = max(-127, min(127, q));
+        w |= ((unsigned) (q + 127)) << (8 * k);
+    }
+    ((unsigned*) send)[row32 + at32] = w;
+    if ((lane & 7) == 0) ssc[bidx] = sc;
+}
+__device__ __forceinline__ void d2_x_recv8_4(float* recv, size_t row32, size_t at32, float* o, float sc) {
+    volatile unsigned* qd = (volatile unsigned*) recv + row32 + at32;
+    unsigned w = qd[0];
+    const long long t0 = clock64();
+    while (w == XNIL16) {
+        w = qd[0];
+        if (clock64() - t0 > 30000000000LL) { printf("mg: window int8 exchange waits too long\n"); __trap(); }
+    }
+    qd[0] = ~0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) o[k] = (float) ((int) ((w >> (8 * k)) & 0xff) - 127) * sc;
+}
+template <int NSEG>
+__global__ void __launch_bounds__(1024) k_d2_joinp_i8(const float* __restrict__ part, size_t ss, XchF X, unsigned k, int c,
+                                                      const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
+                                                      const float* __restrict__ wn, float* __restrict__ xn) {
+    constexpr int W = 4, J = 2;
+    __shared__ float red[32];
+    __shared__ float ssc[N / 32];
+    const int t = blockIdx.x, u = threadIdx.x;
+    const size_t row = (size_t) t * N;
+    const size_t row32 = (size_t) (k % XSLOTS) * WMAXB * (N / 2) + (size_t) t * (N / 2);
+    const float* dt = d ? d + (size_t) t * D2DYN + 2 * D2NG : nullptr;
+    float v[J][W], sq = 0.f;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = W * (u + 1024 * j);
+        if (i >= N) continue;
+        float4 a[NSEG];
+#pragma unroll
+        for (int s = 0; s < NSEG; ++s) a[s] = __ldg((const float4*) (part + (size_t) s * ss + row + i));
+#pragma unroll
+        for (int s = 1; s < NSEG; ++s) {
+            a[0].x += a[s].x; a[0].y += a[s].y; a[0].z += a[s].z; a[0].w += a[s].w;
+        }
+        float4 vv = a[0];
+        if (d) {
+            const float4 bc = __ldg((const float4*) (b + i));
+            const float dc = dt[i / D2G];
+            vv.x *= bc.x + dc; vv.y *= bc.y + dc; vv.z *= bc.z + dc; vv.w *= bc.w + dc;
+            if (t > 0) {
+                float4 pv[NSEG];
+#pragma unroll
+                for (int s = 0; s < NSEG; ++s) pv[s] = __ldg((const float4*) (part + (size_t) s * ss + row - N + i));
+#pragma unroll
+                for (int s = 1; s < NSEG; ++s) {
+                    pv[0].x += pv[s].x; pv[0].y += pv[s].y; pv[0].z += pv[s].z; pv[0].w += pv[s].w;
+                }
+                const float4 bp = __ldg((const float4*) (b + N + i));
+                const float dp = dt[D2NG + i / D2G];
+                vv.x += (bp.x + dp) * pv[0].x; vv.y += (bp.y + dp) * pv[0].y;
+                vv.z += (bp.z + dp) * pv[0].z; vv.w += (bp.w + dp) * pv[0].w;
+            }
+        }
+        v[j][0] = vv.x; v[j][1] = vv.y; v[j][2] = vv.z; v[j][3] = vv.w;
+        d2_x_send8_4(X.send, row32, (size_t) i / 4, &v[j][0], ssc, (unsigned) (i >> 5));
+    }
+    __syncthreads();
+    if (u < N / 32) {
+        const size_t so = row32 + N / 4 + u;
+        ((float*) X.send)[so] = ssc[u];
+        volatile unsigned* qs = (volatile unsigned*) X.recv + so;
+        unsigned sw = qs[0];
+        const long long ts = clock64();
+        while (sw == XNIL16) {
+            sw = qs[0];
+            if (clock64() - ts > 30000000000LL) { printf("mg: window int8 scale waits too long\n"); __trap(); }
+        }
+        qs[0] = ~0u;
+        ssc[u] = __uint_as_float(sw);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = W * (u + 1024 * j);
+        if (i >= N) continue;
+        float o[4];
+        d2_x_recv8_4(X.recv, row32, (size_t) i / 4, o, ssc[i >> 5]);
+        const float4 xv = d ? *(const float4*) (x + row + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float vv[4];
+#pragma unroll
+        for (int ww = 0; ww < W; ++ww) vv[ww] = c == 0 ? v[j][ww] + o[ww] : o[ww] + v[j][ww];
+        if (d) {
+#pragma unroll
+            for (int ww = 0; ww < W; ++ww) vv[ww] += (&xv.x)[ww];
+        }
+#pragma unroll
+        for (int ww = 0; ww < W; ++ww) sq = fmaf(vv[ww], vv[ww], sq);
+#pragma unroll
+        for (int ww = 0; ww < W; ++ww) v[j][ww] = vv[ww];
+        *(float4*) (x + row + i) = make_float4(vv[0], vv[1], vv[2], vv[3]);
+    }
+    const float sc = rsqrtf(block_sum(sq, red) / N + EPS);
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = W * (u + 1024 * j);
+        if (i < N)
+#pragma unroll
+            for (int w = 0; w < W; ++w) xn[row + i + w] = v[j][w] * sc * wn[i + w];
+    }
+}
 // the input side:// the input side: the convolution of the rows xn with their projections (D2SEG parts, dp; their sum also into d for the output side),
 // straight into the product's vectors. Grid R blocks of 1024
 __global__ void __launch_bounds__(1024) k_d2_convp(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b,
@@ -329,12 +452,16 @@ __global__ void __launch_bounds__(1024) k_d2_convp(const float* __restrict__ y, 
     __shared__ float red[32];
     const int t = blockIdx.x, u = threadIdx.x, base = 64 * (u >> 3) + 4 * (u & 7);
     const bool on = u < N / 8;
-    for (int i = u; i < D2DYN; i += 1024) {
-        float a = dp[(size_t) t * D2DYN + i];
+    for (int i4 = u; i4 < D2DYN / 4; i4 += 1024) {
+        const int i = 4 * i4;
+        float4 a = *(const float4*) (dp + (size_t) t * D2DYN + i);
 #pragma unroll
-        for (int s = 1; s < D2SEG; ++s) a += dp[((size_t) s * R + t) * D2DYN + i];
-        ds[i] = a;
-        d[(size_t) t * D2DYN + i] = a;
+        for (int s = 1; s < D2SEG; ++s) {
+            const float4 p = *(const float4*) (dp + ((size_t) s * R + t) * D2DYN + i);
+            a.x += p.x; a.y += p.y; a.z += p.z; a.w += p.w;
+        }
+        *(float4*) (ds + i) = a;
+        *(float4*) (d + (size_t) t * D2DYN + i) = a;
     }
     __syncthreads();
     float4 v[2];
