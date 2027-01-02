@@ -1,0 +1,309 @@
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6c1ec0b..bc85381 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -751,7 +751,7 @@ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
+     const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool skip_masked = false
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1060,12 +1060,16 @@ void launch_fattn(
+ 
+     GGML_ASSERT(block_dim.x % warp_size == 0);
+ 
++    const half * mask_kernel = mask ? (const half *) mask->data : nullptr;
++    if (mask_kernel && skip_masked) {
++        mask_kernel = (const half *) ((uintptr_t) mask_kernel | (uintptr_t) 1);
++    }
+     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
+     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+         (const float2 *) Q->data,
+         (const char *) K_data,
+         (const char *) V_data,
+-        mask ? ((const half *) mask->data) : nullptr,
++        mask_kernel,
+         sinks ? ((const float *) sinks->data) : nullptr,
+         KV_max.ptr,
+         kv_rows ? (const int *) kv_rows->data : nullptr,
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 4358ddc..0b435c3 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -803,7 +803,8 @@ static __global__ void flash_attn_tile(
+     const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
+     const T_K    * GGML_CUDA_RESTRICT K        = (const T_K *) K_ptr;
+     const T_V    * GGML_CUDA_RESTRICT V        = (const T_V *) V_ptr;
+-    const half   * GGML_CUDA_RESTRICT mask     = mask_ptr;
++    const bool skip_masked_mask = (((uintptr_t) mask_ptr) & (uintptr_t) 1) != 0;
++    const half   * GGML_CUDA_RESTRICT mask     = (const half *) ((uintptr_t) mask_ptr & ~(uintptr_t) 1);
+     const float  * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
+     const int    * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
+     float        * GGML_CUDA_RESTRICT dst      = dst_ptr;
+@@ -924,6 +925,12 @@ static __global__ void flash_attn_tile(
+     __shared__ float KQ[ncols * nbatch_fa];
+     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+ #endif // FAST_FP16_AVAILABLE
++    __shared__ int s_skip_lo, s_skip_hi;
++
++    if (skip_masked_mask && maskh && threadIdx.x == 0 && threadIdx.y == 0) {
++        s_skip_lo = ne11;
++        s_skip_hi = -1;
++    }
+ 
+     float KQ_max[cpw];
+ #pragma unroll
+@@ -981,6 +988,34 @@ static __global__ void flash_attn_tile(
+ 
+     __syncthreads();
+ 
++    int skip_lo = 0, skip_hi = 0;
++    if (skip_masked_mask && maskh) {
++        const int j_first = col_Q_0;
++        const int j_last  = min(col_Q_0 + ncols - 1, (int) ne01.z - 1);
++        const half * r0 = maskh + (size_t) j_first * stride_mask;
++        const half * r1 = maskh + (size_t) j_last  * stride_mask;
++        int l_lo = ne11, l_hi = -1;
++        const int nthreads = nwarps * warp_size;
++        const int tid = threadIdx.y * warp_size + threadIdx.x;
++        for (int k = tid; k < ne11; k += nthreads) {
++            if (__half2float(r0[k]) > -1e30f) l_lo = min(l_lo, k);
++            if (__half2float(r1[k]) > -1e30f) l_hi = max(l_hi, k);
++        }
++        for (int o = 16; o > 0; o >>= 1) {
++            l_lo = min(l_lo, __shfl_xor_sync(0xffffffffu, l_lo, o));
++            l_hi = max(l_hi, __shfl_xor_sync(0xffffffffu, l_hi, o));
++        }
++        if (threadIdx.x == 0) {
++            atomicMin(&s_skip_lo, l_lo);
++            atomicMax(&s_skip_hi, l_hi);
++        }
++        __syncthreads();
++        if (s_skip_hi >= 0) {
++            skip_lo = s_skip_lo;
++            skip_hi = s_skip_hi + 1;
++        }
++    }
++
+     // Main loop over KV cache:
+     const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
+         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+@@ -988,25 +1023,31 @@ static __global__ void flash_attn_tile(
+         // Branch with out-of-bounds checks.
+         int k_VKQ_0 = blockIdx.y*nbatch_fa;
+         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
+-            constexpr bool oob_check = false;
+-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++            if (!(skip_hi > 0 && (k_VKQ_0 + nbatch_fa <= skip_lo || k_VKQ_0 >= skip_hi))) {
++                constexpr bool oob_check = false;
++                flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
++                    (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
++                    stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++            }
+             k_VKQ_0 += gridDim.y*nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+-            constexpr bool oob_check = true;
+-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++            if (!(skip_hi > 0 && (k_VKQ_0 + nbatch_fa <= skip_lo || k_VKQ_0 >= skip_hi))) {
++                constexpr bool oob_check = true;
++                flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
++                    (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
++                    stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++            }
+         }
+     } else {
+         // Branch without out-of-bounds checks.
+         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
+-            constexpr bool oob_check = false;
+-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++            if (!(skip_hi > 0 && (k_VKQ_0 + nbatch_fa <= skip_lo || k_VKQ_0 >= skip_hi))) {
++                constexpr bool oob_check = false;
++                flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
++                    (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
++                    stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
++            }
+         }
+     }
+ 
+@@ -1188,6 +1229,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+     const int id        = ggml_cuda_get_device();
+     const int cc        = ggml_cuda_info().devices[id].cc;
+     const int warp_size = 32;
++    const bool mask_skip = ggml_get_op_params_i32(dst, 5) != 0;
+ 
+     // Quantized K/V data is read directly by the kernel.
+     constexpr bool need_f16_K = type_K == GGML_TYPE_F16;
+@@ -1217,7 +1259,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, mask_skip);
+             return;
+         }
+     }
+@@ -1232,7 +1274,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, mask_skip);
+             return;
+         }
+     }
+@@ -1244,7 +1286,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, mask_skip);
+             return;
+         }
+     }
+@@ -1256,7 +1298,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, mask_skip);
+             return;
+         }
+     }
+@@ -1268,7 +1310,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, mask_skip);
+             return;
+         }
+     }
+@@ -1279,7 +1321,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+         const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
+         fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
+         launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
+-            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
++            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size, false, mask_skip);
+         return;
+     }
+ 
+diff --git a/tools/mtmd/models/models.h b/tools/mtmd/models/models.h
+index 3f41c8a..462b186 100644
+--- a/tools/mtmd/models/models.h
++++ b/tools/mtmd/models/models.h
+@@ -1180,6 +1180,7 @@ struct mtmd_graph_muse_glimmer : mtmd_graph {
+     mtmd_graph_muse_glimmer(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+     ggml_cgraph * build() override;
+     ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
++    bool block_sparse_mask() const override { return true; }
+ };
+ 
+ struct mtmd_graph_inkling2v : mtmd_graph {
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+index e85af9a..9efd9d5 100644
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -587,6 +587,9 @@ ggml_tensor * mtmd_graph::build_attn(
+ 
+         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
+         ggml_prec_set_acc(cur, GGML_PREC_F32);
++        if (kq_mask && block_sparse_mask()) {
++            ((int32_t *) cur->op_params)[5] = 1;
++        }
+         if (sinks != nullptr) {
+             ggml_flash_attn_ext_set_sinks(cur, sinks);
+         }
+diff --git a/tools/mtmd/mtmd-graph.h b/tools/mtmd/mtmd-graph.h
+index 41765d0..43f9c85 100644
+--- a/tools/mtmd/mtmd-graph.h
++++ b/tools/mtmd/mtmd-graph.h
+@@ -65,6 +65,8 @@ struct mtmd_graph {
+     virtual ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const;
+     // TODO: build_mm(w, b, x) to support bias
+ 
++    virtual bool block_sparse_mask() const { return false; }
++
+     virtual bool support_batch() const {
+         return false;
+     }
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 29ab39e..dc2595d 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -867,7 +867,7 @@ struct mtmd_context {
+     const int n_embd_text = -1; // -1 means llm context not provided, skip checking this
+     const llama_vocab * vocab = nullptr; // can be nullptr if text_model is not provided
+     const llama_model * text_model = nullptr; // for the token embeddings of mtmd_audio_stream
+-    mtmd_pos_type pos_type;
++    mtmd_pos_type pos_type = MTMD_POS_TYPE_NORMAL;
+ 
+     // these are not token, but strings used to mark the beginning and end of image/audio embeddings
+     std::string img_beg;
+@@ -1710,6 +1710,40 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
+     }
+ }
+ 
++int mtmd_get_output_dim(const mtmd_context * ctx) {
++    try {
++        return ctx ? (int) ctx->n_embd_out() : 0;
++    } catch (...) {
++        return 0;
++    }
++}
++
++mtmd_input_chunk * mtmd_input_chunk_from_bitmap(mtmd_context * ctx, const mtmd_bitmap * bmp) {
++    try {
++        if (!ctx || !ctx->ctx_v || !ctx->image_preproc || !bmp || bmp->is_audio) return nullptr;
++        mtmd_image_u8 img_u8;
++        img_u8.set_size({(int) bmp->nx, (int) bmp->ny}, bmp->is_placeholder());
++        img_u8.cpy_buf(bmp->get_ro_buf());
++        mtmd_image_preproc_out preproc_out = ctx->image_preproc->preprocess(img_u8);
++        if (preproc_out.entries.empty() || preproc_out.grid_x > 0 || preproc_out.has_overview()) return nullptr;
++        size_t n_tokens = 0;
++        for (auto & e : preproc_out.entries) n_tokens += ctx->ctx_v->model.n_output_tokens(&e, false);
++        mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
++        image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
++        image_tokens->nx = (uint32_t) n_tokens;
++        image_tokens->ny = 1;
++        image_tokens->pos = ctx->pos_type;
++        image_tokens->batch_f32.is_audio = false;
++        image_tokens->batch_f32.is_video = false;
++        image_tokens->batch_f32.entries = std::move(preproc_out.entries);
++        image_tokens->id = bmp->id;
++        return new mtmd_input_chunk{MTMD_INPUT_CHUNK_TYPE_IMAGE, {}, std::move(image_tokens), nullptr};
++    } catch (const std::exception & e) {
++        LOG_ERR("%s: %s\n", __func__, e.what());
++        return nullptr;
++    }
++}
++
+ void mtmd_free(mtmd_context * ctx) {
+     delete ctx;
+ }
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 52c6945..855f0c5 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -148,6 +148,12 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
+ 
+ MTMD_API void mtmd_free(mtmd_context * ctx);
+ 
++// output width of the vision projector (its embedding rows)
++MTMD_API int mtmd_get_output_dim(const mtmd_context * ctx);
++
++// image chunk from one bitmap without text tokenization/vocabulary (vision-only fast path)
++MTMD_API mtmd_input_chunk * mtmd_input_chunk_from_bitmap(mtmd_context * ctx, const mtmd_bitmap * bmp);
++
+ // whether we need to set non-causal mask before llama_decode
+ // if chunk is nullptr, we assume the default case where chunk is an image chunk
+ MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk);

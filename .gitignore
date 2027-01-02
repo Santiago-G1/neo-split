@@ -13,7 +13,9 @@ models/museglimmer-mg/*.diff
 models/museglimmer-mg/README.md
 models/museglimmer-mg/source/engine-mg/mg
 models/museglimmer-mg/source/engine-mg/engine-mg/
-models/museglimmer-mg/source/engine-mg/serve/
+models/museglimmer-mg/source/engine-mg/serve/*
+!models/museglimmer-mg/source/engine-mg/serve/mg_vis.cpp
+!models/museglimmer-mg/source/engine-mg/serve/build_mg_vis.sh
 models/museglimmer-mg/source/engine-mg/tools/*
 !models/museglimmer-mg/source/engine-mg/tools/sassfix.py
 !models/museglimmer-mg/source/engine-mg/tools/sassfix_hazards.py
