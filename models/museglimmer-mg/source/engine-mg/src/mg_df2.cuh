@@ -244,26 +244,33 @@ __global__ void __launch_bounds__(1024) k_d2_joinp_bf16(const float* __restrict_
     for (int j = 0; j < J; ++j) {
         const int i = W * (u + 1024 * j);
         if (i >= N) continue;
+        float4 a[NSEG];
 #pragma unroll
-        for (int w = 0; w < W; ++w) {
-            float a[NSEG];
+        for (int s = 0; s < NSEG; ++s) a[s] = __ldg((const float4*) (part + (size_t) s * ss + row + i));
 #pragma unroll
-            for (int s = 0; s < NSEG; ++s) a[s] = __ldg(part + (size_t) s * ss + row + i + w);
+        for (int s = 1; s < NSEG; ++s) {
+            a[0].x += a[s].x; a[0].y += a[s].y; a[0].z += a[s].z; a[0].w += a[s].w;
+        }
+        float4 vv = a[0];
+        if (d) {
+            const float4 bc = __ldg((const float4*) (b + i));
+            const float dc = dt[i / D2G];
+            vv.x *= bc.x + dc; vv.y *= bc.y + dc; vv.z *= bc.z + dc; vv.w *= bc.w + dc;
+            if (t > 0) {
+                float4 pv[NSEG];
 #pragma unroll
-            for (int s = 1; s < NSEG; ++s) a[0] += a[s];
-            v[j][w] = a[0];
-            if (d) {
-                v[j][w] *= b[i + w] + dt[i / D2G];
-                if (t > 0) {
-                    float pv[NSEG];
+                for (int s = 0; s < NSEG; ++s) pv[s] = __ldg((const float4*) (part + (size_t) s * ss + row - N + i));
 #pragma unroll
-                    for (int s = 0; s < NSEG; ++s) pv[s] = __ldg(part + (size_t) s * ss + row - N + i + w);
-#pragma unroll
-                    for (int s = 1; s < NSEG; ++s) pv[0] += pv[s];
-                    v[j][w] += (b[N + i + w] + dt[D2NG + i / D2G]) * pv[0];
+                for (int s = 1; s < NSEG; ++s) {
+                    pv[0].x += pv[s].x; pv[0].y += pv[s].y; pv[0].z += pv[s].z; pv[0].w += pv[s].w;
                 }
+                const float4 bp = __ldg((const float4*) (b + N + i));
+                const float dp = dt[D2NG + i / D2G];
+                vv.x += (bp.x + dp) * pv[0].x; vv.y += (bp.y + dp) * pv[0].y;
+                vv.z += (bp.z + dp) * pv[0].z; vv.w += (bp.w + dp) * pv[0].w;
             }
         }
+        v[j][0] = vv.x; v[j][1] = vv.y; v[j][2] = vv.z; v[j][3] = vv.w;
         const unsigned long long w = (unsigned long long) (mg_bf16_bits(v[j][0]) | (mg_bf16_bits(v[j][1]) << 16)) |
                                      ((unsigned long long) (mg_bf16_bits(v[j][2]) | (mg_bf16_bits(v[j][3]) << 16)) << 32);
         ((unsigned long long*) X.send)[slot + (size_t) i / 4] = w;
@@ -289,25 +296,32 @@ __global__ void __launch_bounds__(1024) k_d2_joinp_bf16(const float* __restrict_
         o[1] = __uint_as_float(l0 & 0xffff0000u);
         o[2] = __uint_as_float((h0 & 0xffffu) << 16);
         o[3] = __uint_as_float(h0 & 0xffff0000u);
+        const float4 xv = d ? *(const float4*) (x + row + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float vv[4];
 #pragma unroll
-        for (int ww = 0; ww < W; ++ww) {
-            v[j][ww] = c == 0 ? v[j][ww] + o[ww] : o[ww] + v[j][ww];
-            if (d) v[j][ww] += x[row + i + ww];
-            sq = fmaf(v[j][ww], v[j][ww], sq);
+        for (int ww = 0; ww < W; ++ww) vv[ww] = c == 0 ? v[j][ww] + o[ww] : o[ww] + v[j][ww];
+        if (d) {
+#pragma unroll
+            for (int ww = 0; ww < W; ++ww) vv[ww] += (&xv.x)[ww];
         }
 #pragma unroll
-        for (int ww = 0; ww < W; ++ww) x[row + i + ww] = v[j][ww];
+        for (int ww = 0; ww < W; ++ww) sq = fmaf(vv[ww], vv[ww], sq);
+#pragma unroll
+        for (int ww = 0; ww < W; ++ww) v[j][ww] = vv[ww];
+        *(float4*) (x + row + i) = make_float4(vv[0], vv[1], vv[2], vv[3]);
     }
     const float sc = rsqrtf(block_sum(sq, red) / N + EPS);
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const int i = W * (u + 1024 * j);
-        if (i < N)
-#pragma unroll
-            for (int w = 0; w < W; ++w) xn[row + i + w] = v[j][w] * sc * wn[i + w];
+        if (i < N) {
+            const float4 ww = *(const float4*) (wn + i);
+            const float4 o4 = make_float4(v[j][0] * sc * ww.x, v[j][1] * sc * ww.y, v[j][2] * sc * ww.z, v[j][3] * sc * ww.w);
+            *(float4*) (xn + row + i) = o4;
+        }
     }
 }
-// the input side: the convolution of the rows xn with their projections (D2SEG parts, dp; their sum also into d for the output side),
+// the input side:// the input side: the convolution of the rows xn with their projections (D2SEG parts, dp; their sum also into d for the output side),
 // straight into the product's vectors. Grid R blocks of 1024
 __global__ void __launch_bounds__(1024) k_d2_convp(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b,
                                                    float* __restrict__ d, LrX P) {

@@ -202,6 +202,116 @@ __global__ void __launch_bounds__(1024) k_lrprep(const float* __restrict__ x0, i
         }
     }
 }
+// WO (nb = 8, 2048 values): one float4 a thread, 512 threads active.
+__global__ void __launch_bounds__(512) k_lrprep0_f4(const float* __restrict__ x0, int stride, int nb, LrX P) {
+    __shared__ float red[16];
+    const int n = nb * QK, nu = nb * 32, tid = threadIdx.x, t = blockIdx.x;
+    const float* x = x0 + (size_t) t * stride;
+    const float4 v = (tid < n / 4) ? __ldg((const float4*) x + tid) : make_float4(0.f, 0.f, 0.f, 0.f);
+    float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) red[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        float m = tid < (int) (blockDim.x >> 5) ? red[tid] : 0.f;
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (tid == 0) red[0] = m;
+    }
+    __syncthreads();
+    int e = 0;
+    if (red[0] > 0.f) frexpf(red[0], &e);
+    const int S = red[0] > 0.f ? 14 - e : 0;
+    const float sc = ldexpf(1.f, S), sn = ldexpf(1.f, S - 24);
+    if (tid == 0) P.un[t] = ldexpf(1.f, 24 - S);
+    float sum = v.x + v.y + v.z + v.w;
+    for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const unsigned lane = tid & 31;
+    const float other = __shfl_sync(0xffffffffu, sum, (lane + 8) & 31);
+    const int q = tid >> 4, j = tid & 7;
+    if (tid < n / 4) {
+        const int u = q * 8 + j;
+        if ((tid & 15) == 0) *(float2*) (P.ssn + (size_t) t * nb * 8 + 2 * q) = make_float2(sum * sn, other * sn);
+        const uint2 w = make_uint2(pk_h2(v.x * sc, v.z * sc), pk_h2(v.y * sc, v.w * sc));
+        uint2* dst = (uint2*) &P.xh[(size_t) t * nu + u];
+        if (tid & 8) dst[1] = w; else dst[0] = w;
+    }
+}
+// STG 1 (FFN silu) with the vector split into B blocks per token: each block does 1 unit of 8 values a thread,
+// then a device-wide barrier over its token's B blocks joins the maxima. Same arithmetic and output as k_lrprep.
+template <int STG, int NBX, int NSEG>
+__global__ void __launch_bounds__(1024) k_lrprep_split(const float* __restrict__ x0, int stride, int nb, LrX P,
+                                                       size_t ss, float* __restrict__ mxbuf, unsigned* __restrict__ bars) {
+    constexpr int NT = 1024;
+    __shared__ float red[32];
+    const int n = nb * QK, nu = nb * 32, tid = threadIdx.x, t = blockIdx.y, b = blockIdx.x, B = gridDim.x;
+    const int chunk = (((nu + B - 1) / B) + 7) & ~7;
+    const int u0 = b * chunk, u1 = min(nu, u0 + chunk);
+    const float* x = x0 + (size_t) t * stride;
+    const int u = u0 + tid;
+    float4 lo = make_float4(0.f, 0.f, 0.f, 0.f), hi = make_float4(0.f, 0.f, 0.f, 0.f);
+    float mx = 0.f;
+    if (u < u1) {
+        const int base = 64 * (u >> 3) + 4 * (u & 7);
+        auto rd = [&](int i) {
+            float4 p[NSEG];
+#pragma unroll
+            for (int s = 0; s < NSEG; ++s) p[s] = __ldg((const float4*) (x + (size_t) s * ss + i));
+#pragma unroll
+            for (int s = 1; s < NSEG; ++s) p[0] = f4add(p[0], p[s]);
+            return p[0];
+        };
+        auto ld = [&](int i) {
+            float4 v = rd(i);
+            if (STG) {
+                const float4 g = v, uu = rd(n + i);
+                v = make_float4(g.x / (1.f + expf(-g.x)) * uu.x, g.y / (1.f + expf(-g.y)) * uu.y,
+                                g.z / (1.f + expf(-g.z)) * uu.z, g.w / (1.f + expf(-g.w)) * uu.w);
+            }
+            return v;
+        };
+        lo = ld(base), hi = ld(base + 32);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(lo.z), fabsf(lo.w))));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(hi.x), fabsf(hi.y)), fmaxf(fabsf(hi.z), fabsf(hi.w))));
+    }
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) red[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        float m = red[tid];
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (tid == 0) red[0] = m;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        mxbuf[t * B + b] = red[0];
+        __threadfence();
+        atomicAdd(&bars[t * 2], 1u);
+        while (atomicAdd(&bars[t * 2], 0u) < (unsigned) B) { }
+        __threadfence();
+        float gm = 0.f;
+        for (int i = 0; i < B; ++i) gm = fmaxf(gm, mxbuf[t * B + i]);
+        red[0] = gm;
+        unsigned d = atomicAdd(&bars[t * 2 + 1], 1u);
+        if (d == (unsigned) B - 1) { bars[t * 2] = 0u; bars[t * 2 + 1] = 0u; }
+    }
+    __syncthreads();
+    int e = 0;
+    if (red[0] > 0.f) frexpf(red[0], &e);
+    const int S = red[0] > 0.f ? 14 - e : 0;
+    const float sc = ldexpf(1.f, S), sn = ldexpf(1.f, S - 24);
+    if (tid == 0 && b == 0) P.un[t] = ldexpf(1.f, 24 - S);
+    float sl = lo.x + lo.y + lo.z + lo.w, sh = hi.x + hi.y + hi.z + hi.w;
+    for (int o = 1; o < 8; o <<= 1) {
+        sl += __shfl_xor_sync(0xffffffffu, sl, o);
+        sh += __shfl_xor_sync(0xffffffffu, sh, o);
+    }
+    if (u < u1) {
+        if ((u & 7) == 0) *(float2*) (P.ssn + (size_t) t * nb * 8 + 2 * (u >> 3)) = make_float2(sl * sn, sh * sn);
+        P.xh[(size_t) t * nu + u] = make_uint4(pk_h2(lo.x * sc, lo.z * sc), pk_h2(lo.y * sc, lo.w * sc),
+                                               pk_h2(hi.x * sc, hi.z * sc), pk_h2(hi.y * sc, hi.w * sc));
+    }
+}
+
 // ---- the window's exchange (21 Dec 2026, evening): plain floats, four a store, no counts: a float of the inbox that is not XNIL (a NaN
 // pattern no product makes) has arrived; the reader puts XNIL back. The other card writes this slot again only two exchanges later,
 // after it has had this card's next partials, which a later kernel sends: the reset is always done by then. Half the bytes of k_join's
@@ -309,12 +419,26 @@ __device__ __forceinline__ void x_recv16_4(float* recv, size_t at64, float* o) {
 // int8 version of the window exchange: one f32 scale per 32 values (8 lanes), 4 bytes of data per thread
 constexpr size_t X8_DATA = (size_t) XSLOTS * WMAXB * N / 2;   // 4-byte words: after the f16 area (bytes 0..212991)
 constexpr size_t X8_SCALE = X8_DATA + (size_t) XSLOTS * WMAXB * (N / 4);
+__device__ __forceinline__ unsigned pk_s16(float x) {
+    if (!(x > 0.f)) return 0u;
+    unsigned u = __float_as_uint(x);
+    int e = (int) (u >> 23) - 96;
+    unsigned m = (u & 0x7fffffu) + 0x1000u;
+    if (m >= 0x800000u) { m = 0; ++e; }
+    if (e <= 0) return 0u;
+    if (e >= 63) return 0xffffu;
+    return ((unsigned) e << 10) | (m >> 13);
+}
+__device__ __forceinline__ float up_s16(unsigned p) {
+    if (p < 1024u) return 0.f;
+    const unsigned u = (((p >> 10) + 96u) << 23) | ((p & 0x3ffu) << 13);
+    return __uint_as_float(u);
+}
 __device__ __forceinline__ void x_send8_4(float* send, size_t at64, const float* v) {
     const unsigned lane = threadIdx.x & 31;
     float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
     const float sc = m > 0.f ? m / 127.f : 0.f;
     unsigned w = 0;
 #pragma unroll
@@ -324,7 +448,8 @@ __device__ __forceinline__ void x_send8_4(float* send, size_t at64, const float*
         w |= ((unsigned) (q + 127)) << (8 * k);
     }
     ((unsigned*) send)[X8_DATA + at64] = w;
-    if ((lane & 7) == 0) ((float*) send)[X8_SCALE + (at64 >> 3)] = sc;
+    const float sc_hi = __shfl_sync(0xffffffffu, sc, (int) (lane | 4u));
+    if ((lane & 7) == 0) ((unsigned*) send)[X8_SCALE + (at64 >> 3)] = pk_s16(sc) | (pk_s16(sc_hi) << 16);
 }
 __device__ __forceinline__ void x_recv8_4(float* recv, size_t at64, float* o) {
     const unsigned lane = threadIdx.x & 31;
@@ -376,7 +501,7 @@ __global__ void __launch_bounds__(1024) k_joinp16(const float* __restrict__ part
     constexpr int W = 4, J = 2;
     __shared__ float red[32];
     __shared__ __align__(16) float sx[N];
-    __shared__ float ssc[I8 ? (N / 32) : 1];
+    __shared__ float ssc[I8 ? (N / 16) : 1];
     const int t = blockIdx.x, u = threadIdx.x;
     const size_t row = (size_t) t * N;
     const size_t slot = (size_t) (k % XSLOTS) * WMAXB * (N / 4) + (size_t) t * (N / 4);
@@ -417,7 +542,8 @@ __global__ void __launch_bounds__(1024) k_joinp16(const float* __restrict__ part
                 if (clock64() - ts > 30000000000LL) { printf("mg: window int8 scale waits too long\n"); __trap(); }
             }
             qs[0] = ~0u;
-            ssc[u] = __uint_as_float(sw);
+            ssc[2 * u] = up_s16(sw & 0xffffu);
+            ssc[2 * u + 1] = up_s16(sw >> 16);
         }
         __syncthreads();
     }
@@ -426,7 +552,7 @@ __global__ void __launch_bounds__(1024) k_joinp16(const float* __restrict__ part
         const int i = W * (u + 1024 * j);
         if (i >= N) continue;
         float o[W];
-        if constexpr (I8) x_recv8_sh(X.recv, slot + (size_t) i / 4, o, ssc[i >> 5]);
+        if constexpr (I8) x_recv8_sh(X.recv, slot + (size_t) i / 4, o, ssc[i >> 4]);
         else x_recv16_4(X.recv, slot + (size_t) i / 4, o);
 #pragma unroll
         for (int w = 0; w < W; ++w) {

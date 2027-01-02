@@ -183,6 +183,8 @@ struct Card {
     cudaEvent_t hkK[4] = {}, hkend[4] = {}, hkstart = nullptr;
     unsigned hj[4] = {};
     LrX lx{};                       // k_lr's prepared vectors, WMAX tokens (MG_LR)
+    float* lr_max = nullptr;        // per-block maxima for k_lrprep_split
+    unsigned* lr_bars = nullptr;    // per-token arrival/depart counters (reset by the last block)
     int kvf_cap = 0, kvf_upto = 0;  // decode f16 K/V cache capacity (rows) and filled prefix (global layers)
     float* wfeat = nullptr;         // with a drafter: the last window's features [T][5][N] (f32)
     __half* rfeat = nullptr;        // the last read chunk's [T][5][N] (f16)
@@ -335,6 +337,9 @@ static void load_card(Model& M, int c) {
     K.x = falloc(K, T * N), K.xa = falloc(K, T * N), K.qkvg = falloc(K, T * QKVG), K.o = falloc(K, T * QC), K.part = falloc(K, T * N);
     K.gu = falloc(K, T * 2 * FFC), K.apart = falloc(K, M.apart_floats()), K.logits = falloc(K, (size_t) (g_il ? WMAX : 1) * VH), K.am = falloc(K, 4 * WMAX);
     K.rope_tab = falloc(K, (size_t) WMAX * 2 * HD);
+    K.lr_max = falloc(K, (size_t) WMAX * 8);
+    K.lr_bars = (unsigned*) dalloc(K, (size_t) WMAX * 2 * sizeof(unsigned));
+    CK(cudaMemset(K.lr_bars, 0, (size_t) WMAX * 2 * sizeof(unsigned)));
     if (g_il) {
         K.lx.xh = (uint4*) dalloc(K, (size_t) WMAX * NBD * 32 * 16);
         K.lx.ssn = falloc(K, (size_t) WMAX * NBD * 8), K.lx.un = falloc(K, WMAX);
@@ -708,7 +713,14 @@ struct Engine {
     template <int STG, int NS = 0>
     void lr(Card& K, Kind kd, const Mat& m, const float* x, int stride, int T, float* y, int ldy, int sgo = 0) {
         constexpr int NSEL = NS ? NS : SG_GU;
-        k_lrprep<STG, NBD, STG ? NSEL : 1><<<T, 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride);
+        if constexpr (STG == 1 && NSEL == SG_GU && NS == 0) {
+            const int B = std::min(8, std::max(1, K.sms / T));
+            k_lrprep_split<STG, NBD, NSEL><<<dim3(B, T), 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride, K.lr_max, K.lr_bars);
+        } else if (m.nb == 8) {
+            k_lrprep0_f4<<<T, 512, 0, K.st>>>(x, stride, m.nb, K.lx);
+        } else {
+            k_lrprep<STG, STG ? NBD : NBN, STG ? NSEL : 1><<<T, 1024, 0, K.st>>>(x, stride, m.nb, K.lx, (size_t) T * stride);
+        }
         lr_T(K, kd, m, K.lx, T, y, ldy, sgo);
     }
     // a window: T tokens at pos0 .. (embeddings in hemb), every row's logits and argmax. Each token's operations are its own whatever T
@@ -786,7 +798,7 @@ struct Engine {
         CK(cudaMemcpyAsync(K.xa, hemb, (size_t) T * N * 4, cudaMemcpyHostToDevice, K.st));
         k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
         k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, K.xa, nullptr, N, EPS);
-        k_lrprep<0><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
+        k_lrprep<0, NBN, 1><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
         k_rope_tab<<<T, HD, 0, K.st>>>(K.rope_tab, pos0, M.rope_base);
         const bool kvf = K.kvf_cap > 0 && pos0 + T <= K.kvf_cap;
         int kvf_lo = 0;

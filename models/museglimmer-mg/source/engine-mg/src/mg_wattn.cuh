@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(WT) k_wattn(const float* __restrict__ qkvg, in
                 }
             }
 #pragma unroll
-            for (int j = 0; j < NQ; ++j) s[j] = s[j] == -INFINITY ? 0.f : __expf(s[j] - mn[j]);
+            for (int j = 0; j < NQ; ++j) s[j] = s[j] == -INFINITY ? 0.f : expf(s[j] - mn[j]);
             __syncthreads();
             {
                 const float r = warp_sum_many<NQ>(s, lane);
