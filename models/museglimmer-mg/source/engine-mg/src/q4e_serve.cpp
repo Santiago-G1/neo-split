@@ -586,11 +586,17 @@ DraftHook default_drafts(ServeEngine& e, const ServeArgs& a) {
     if ((K <= 0 && KM <= 0) || e.max_window() < 2) return nullptr;
     const char* mv = std::getenv("Q4E_LOOKUP_MIN");
     const int nmin_mtp = mv ? std::atoi(mv) : 6;
-    return [&e, K, KM, nmin_mtp](const std::vector<int>& ctx, int room) {
+    // Q4E_SPEC_LONG / Q4E_SPEC_AT: use fewer drafts once the conversation reaches a depth.
+    const char* lv = std::getenv("Q4E_SPEC_LONG");
+    const int KL = lv ? std::max(0, std::atoi(lv)) : KM;
+    const char* av = std::getenv("Q4E_SPEC_AT");
+    const int at = av ? std::max(1, std::atoi(av)) : 16384;
+    return [&e, K, KM, KL, at, nmin_mtp](const std::vector<int>& ctx, int room) {
+        const int lim = (int) ctx.size() >= at ? KL : KM;
         int m = 0;
         std::vector<int> d = K > 0 ? lookup_drafts(ctx, std::min(K, room), 3, 16, &m) : std::vector<int>{};
-        if (KM > 0 && (d.empty() || m < nmin_mtp)) {
-            std::vector<int> md((size_t) std::min(KM, room));
+        if (lim > 0 && (d.empty() || m < nmin_mtp)) {
+            std::vector<int> md((size_t) std::min(lim, room));
             const int n = e.draft(ctx.back(), (int) md.size(), md.data());
             if (n > 0) d.assign(md.begin(), md.begin() + std::min(n, (int) md.size()));
         }
