@@ -27,6 +27,7 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
   GENI. SIGTERM stops the engine, the tokenizer and the encoder.
 """
 import argparse
+import array
 import base64
 import codecs
 import collections
@@ -45,6 +46,8 @@ import time
 import uuid
 import hashlib
 import tempfile
+import mmap
+import struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ap = argparse.ArgumentParser()
@@ -56,6 +59,10 @@ ap.add_argument("-c", "--ctx", type=int, default=262144)
 ap.add_argument("--engine", required=True, help="engine-mg's mg")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
 ap.add_argument("--drafter", default=os.environ.get("MG_DRAFTER", ""), help="the model's DFlash 2 drafter (GGUF): drafts checked in windows, the replies stay the same")
+ap.add_argument("--lookup", type=int, default=int(os.environ.get("MG_LOOKUP", "16")),
+                help="prompt-lookup drafts (engine --lookup): exact context repeats are drafted directly; 0 off (default 16)")
+ap.add_argument("--lookup-min", type=int, default=int(os.environ.get("MG_LOOKUP_MIN", os.environ.get("Q4E_LOOKUP_MIN", "12"))),
+                help="a context match of at least this many tokens uses prompt lookup instead of the draft layer (Q4E_LOOKUP_MIN)")
 ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded by mg_vis (CPU by default; --vis-gpu puts the projector on a third GPU (CUDA device 2))")
 ap.add_argument("--vis", default="", help="mg_vis (default: beside this server; mg_vis-gpu with --vis-gpu)")
 ap.add_argument("--vis-gpu", action="store_true", default=os.environ.get("MG_VIS_GPU", "").lower() in ("1", "true", "yes", "on"),
@@ -93,15 +100,100 @@ QUEUE_SECONDS = 3600
 # 8 positions free, so a shortened answer is never refused, and a prompt with no room left gets a 400 (#74).
 ENGINE_SPARE = 8
 
-r = gguf.GGUFReader(A.model)
-f = r.fields["tokenizer.ggml.tokens"]
-TOKS = [bytes(f.parts[i]).decode("utf-8") for i in f.data]
-tt = r.fields["tokenizer.ggml.token_type"]
-TYPES = [int(tt.parts[i][0]) for i in tt.data]
-tf = r.fields.get("tokenizer.chat_template")
-TEMPLATE = bytes(tf.parts[tf.data[0]]).decode("utf-8")
+def fast_gguf_meta(path):
+    """Read only the tokenizer metadata of a GGUF (tokens, token_type, chat_template).
+
+    GGUFReader walks every array element through numpy views; for this model's 202k-token arrays that costs ~26 s of
+    server startup. This scans the same little-endian v2/v3 metadata with mmap; callers fall back to GGUFReader on any
+    unexpected field/type."""
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    with open(path, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    try:
+        u32 = lambda o: struct.unpack_from("<I", mm, o)[0]
+        u64 = lambda o: struct.unpack_from("<Q", mm, o)[0]
+        if u32(0) != 0x46554747 or u32(4) < 2:
+            raise ValueError("not a little-endian GGUF v2+")
+        off = 8
+        n_kv = u64(off + 8)
+        off += 16
+        tokens = types = template = None
+
+        def get_str(o):
+            n = u64(o)
+            o += 8
+            if o + n > len(mm):
+                raise ValueError("string past EOF")
+            return mm[o:o + n].decode("utf-8"), o + n
+
+        for _ in range(n_kv):
+            key, off = get_str(off)
+            t = u32(off)
+            off += 4
+            if t == 8:
+                val, off = get_str(off)
+                if key == "tokenizer.chat_template":
+                    template = val
+            elif t == 9:
+                at = u32(off)
+                off += 4
+                n = u64(off)
+                off += 8
+                if at == 8:
+                    if key == "tokenizer.ggml.tokens":
+                        toks = []
+                        for _i in range(n):
+                            ln = u64(off)
+                            off += 8
+                            if off + ln > len(mm):
+                                raise ValueError("token past EOF")
+                            toks.append(mm[off:off + ln].decode("utf-8"))
+                            off += ln
+                        tokens = toks
+                    else:
+                        for _i in range(n):
+                            ln = u64(off)
+                            off += 8 + ln
+                elif at in sizes:
+                    if key == "tokenizer.ggml.token_type":
+                        if at != 5:
+                            raise ValueError("token_type is not i32")
+                        a = array.array("i")
+                        a.frombytes(mm[off:off + 4 * n])
+                        types = a.tolist()
+                    off += sizes[at] * n
+                else:
+                    raise ValueError("unsupported array type")
+            elif t in sizes:
+                off += sizes[t]
+            else:
+                raise ValueError("unsupported field type")
+            if off > len(mm):
+                raise ValueError("metadata past EOF")
+        if tokens is None or types is None or template is None or len(tokens) != len(types):
+            raise ValueError("missing tokenizer metadata")
+        return tokens, types, template
+    finally:
+        mm.close()
+
+
+def read_model_meta(path):
+    try:
+        return fast_gguf_meta(path)
+    except Exception:
+        pass
+    r = gguf.GGUFReader(path)
+    f = r.fields["tokenizer.ggml.tokens"]
+    toks = [bytes(f.parts[i]).decode("utf-8") for i in f.data]
+    tt = r.fields["tokenizer.ggml.token_type"]
+    types = [int(tt.parts[i][0]) for i in tt.data]
+    tf = r.fields.get("tokenizer.chat_template")
+    template = bytes(tf.parts[tf.data[0]]).decode("utf-8")
+    return toks, types, template
+
+
+TOKS, TYPES, TEMPLATE = read_model_meta(A.model)
 TEMPLATE = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", TEMPLATE)   # transformers' assistant-mask tags: no output
-del r, f, tt, tf
 CONTROL = {i for i, t in enumerate(TYPES) if t == 3}
 bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
 cs, n_ = bs[:], 0
@@ -248,6 +340,22 @@ class Tok:
 
 TOK = Tok()
 
+IMG_MARKERS = None
+
+def img_marker_tokens():
+    """(pre, post) token ids of the model's image markers from the tokenizer, or None if unknown; the encoder then scans the GGUF."""
+    global IMG_MARKERS
+    if IMG_MARKERS is None:
+        try:
+            a = TOK.ids("<|image_start|>", False)
+            b = TOK.ids("<|image_end|>", False)
+        except Exception:
+            return None
+        if len(a) != 1 or len(b) != 1 or a[0] < 0 or b[0] < 0:
+            return None
+        IMG_MARKERS = (a[0], b[0])
+    return IMG_MARKERS
+
 
 # ------------------------------------------------------------------ pictures (--mmproj; 22 Dec): mg_vis kept up, the engine's GENI
 IMG_PAD = 202047                   # < |reserved_special_token_2047|>: the engine's image_pad; a picture is a run of them (never
@@ -314,28 +422,76 @@ def take_images(messages):
 def pin_in_ram(path):
     """--vis-pin: the file copied into locked anonymous memory (memfd + mlock), so every encoder start reads it at RAM speed. A model
     folder on a FUSE share (Unraid's /mnt/user) reads at ~1.4 GB/s even from its cache: 1.4 s of the encoder's 2.1 s start for Glimmer's
-    1.7 GB projector. -> (the path the encoder opens, seconds it took). The copy stays for the server's life (PIN keeps it)."""
+    1.7 GB projector. If mlock is not permitted (an unprivileged container's RLIMIT_MEMLOCK can stay at 8 MiB), the memfd copy is kept
+    unlocked and still read at RAM speed while resident. MG_VIS_RAM names a ramfs mount: the copy there is unswappable without mlock.
+    -> (path, seconds, locked, mlock error). PIN keeps the copy for the server's life."""
     import ctypes, mmap
     t0 = time.monotonic()
     size = os.path.getsize(path)
+    ram = os.environ.get("MG_VIS_RAM", "")
+    if ram:
+        if not os.path.ismount(ram):
+            raise OSError(f"MG_VIS_RAM {ram} is not a mount point")
+        dst = os.path.join(ram, os.path.basename(path))
+        if os.path.exists(dst) and os.path.getsize(dst) == size:
+            return dst, time.monotonic() - t0, True, "ramfs"
+        tmp = dst + ".tmp"
+        try:
+            sfd = os.open(path, os.O_RDONLY)
+            dfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                size = os.fstat(sfd).st_size
+                off = 0
+                while off < size:
+                    n = os.sendfile(dfd, sfd, off, min(64 << 20, size - off))
+                    if n <= 0:
+                        raise OSError("sendfile returned %d" % n)
+                    off += n
+            finally:
+                os.close(sfd)
+                os.close(dfd)
+        except OSError:
+            with open(path, "rb") as src, open(tmp, "wb") as out:
+                while True:
+                    b = src.read(64 << 20)
+                    if not b:
+                        break
+                    out.write(b)
+                out.flush()
+        os.replace(tmp, dst)
+        try:
+            f = os.open(path, os.O_RDONLY)
+            os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.close(f)
+        except OSError:
+            pass
+        return dst, time.monotonic() - t0, True, "ramfs"
     fd = os.memfd_create("mg-vis-" + os.path.basename(path), 0)
     with open(path, "rb") as src:
         while True:
             b = src.read(64 << 20)
             if not b:
                 break
-            os.write(fd, b)
+            off = 0
+            while off < len(b):
+                n = os.write(fd, b[off:])
+                if n <= 0:
+                    raise OSError("short write to the projector memfd")
+                off += n
     mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
     view = ctypes.c_char.from_buffer(mm)
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    locked, why = True, None
     if libc.mlock(ctypes.addressof(view), size) != 0:
-        raise OSError(ctypes.get_errno(), f"mlock {size >> 20} MiB (RLIMIT_MEMLOCK?)")
+        locked, why = False, f"mlock {size >> 20} MiB failed: {os.strerror(ctypes.get_errno())}"
     PIN.append((fd, mm, view))
-    return f"/proc/{os.getpid()}/fd/{fd}", time.monotonic() - t0
+    return f"/proc/{os.getpid()}/fd/{fd}", time.monotonic() - t0, locked, why
 
 
 PIN = []   # --vis-pin's memfd, mapping and view: kept for the server's life
+PIN_LOCK = threading.Lock()
+PIN_EARLY_STARTED = False
 
 
 class Vis:
@@ -416,8 +572,10 @@ class Vis:
             if not ans or not ans.startswith("VRAM ok"):
                 raise RuntimeError(f"the engine did not lend VRAM: {ans}")
             t_lend = time.monotonic() - t0
+            mk = img_marker_tokens()
+            extra = ["--pre-token", str(mk[0]), "--post-token", str(mk[1])] if mk else []
             p = subprocess.Popen([exe, "--model", A.model, "--mmproj", self.mmproj, "--threads", str(A.vis_threads),
-                                  "--max-tokens", str(A.vis_max_tokens), "--gpu"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  "--max-tokens", str(A.vis_max_tokens), "--gpu"] + extra, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(card)))
             out = []
             try:
@@ -533,6 +691,64 @@ class Vis:
 
 
 VIS = None
+
+
+def drop_file_cache(path):
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def pin_vis():
+    """--vis-pin: copy the projector to a memfd and keep it resident. READY waits for this; an unlocked container
+    (RLIMIT_MEMLOCK 8 MiB) keeps the memfd in RAM; touching its pages every MG_VIS_PIN_TOUCH seconds keeps them off the
+    inactive list before the first picture."""
+    global VIS
+    with PIN_LOCK:
+        if VIS is None or not A.vis_pin or getattr(VIS, "pinned", False):
+            return
+        drop_file_cache(A.model)
+        try:
+            pinned, secs, locked, why = pin_in_ram(A.mmproj)
+        except OSError as ex:
+            print(f"mg_server: --vis-pin failed ({ex}); the encoder reads the projector from its file", file=sys.stderr, flush=True)
+            return
+        how = "locked RAM" if locked else f"RAM, {why}"
+        print(f"mg_server: --vis-pin: {os.path.getsize(A.mmproj) / 1e9:.2f} GB of {os.path.basename(A.mmproj)} copied into {how} "
+              f"in {secs:.1f} s ({pinned})", file=sys.stderr, flush=True)
+        VIS.mmproj = pinned
+        VIS.pinned = True
+        interval = float(os.environ.get("MG_VIS_PIN_TOUCH", "60"))
+        if not locked and interval > 0 and PIN:
+            mm = PIN[-1][1]
+
+            def keeper():
+                while True:
+                    time.sleep(interval)
+                    for i in range(0, len(mm), 4096):
+                        mm[i]
+
+            threading.Thread(target=keeper, name="vis-pin-keep", daemon=True).start()
+
+
+def start_pin_early():
+    global PIN_EARLY_STARTED
+    if VIS is None or not A.vis_pin:
+        return
+    with PIN_LOCK:
+        if PIN_EARLY_STARTED or getattr(VIS, "pinned", False):
+            return
+        PIN_EARLY_STARTED = True
+    threading.Thread(target=pin_vis, name="vis-pin-early", daemon=True).start()
 
 
 def prompt_ids(text, pics):
@@ -693,10 +909,25 @@ class Engine:
         cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if A.mmproj else [])
         if A.drafter:   # the DFlash 2 drafter (21 Dec): the same replies, faster
             cmd += ["--mtp", A.drafter, "--spec", os.environ.get("MG_SPEC", "7")]
+        env = dict(os.environ)
+        if A.lookup > 0:
+            cmd += ["--lookup", str(A.lookup)]
+            env["Q4E_LOOKUP_MIN"] = str(A.lookup_min)
         print("mg_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, preexec_fn=_pdeath)
         self.q = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_err, daemon=True).start()
+
+    def _read_err(self):
+        for line in self.p.stderr:
+            try:
+                sys.stderr.write(line.decode("utf-8", "replace"))
+                sys.stderr.flush()
+            except Exception:
+                pass
+            if b"mg: loaded in" in line:
+                start_pin_early()
 
     def _read(self):
         for line in self.p.stdout:
@@ -704,6 +935,7 @@ class Engine:
             if s.startswith("INFO "):
                 STATE["info"] = s[5:]
             elif s.startswith("READY"):
+                pin_vis()
                 STATE["ready"] = True
                 print(f"mg_server: the engine is ready ({s})", file=sys.stderr, flush=True)
             else:
@@ -1246,15 +1478,13 @@ if __name__ == "__main__":
     ENGINE = Engine()
     if A.mmproj:
         VIS = Vis()   # the picture encoder, kept up beside the engine (its first encode starts it)
-        if A.vis_pin:
-            try:
-                pinned, secs = pin_in_ram(A.mmproj)
-                print(f"mg_server: --vis-pin: {os.path.getsize(A.mmproj) / 1e9:.2f} GB of {os.path.basename(A.mmproj)} copied into locked RAM "
-                      f"in {secs:.1f} s ({pinned})", file=sys.stderr, flush=True)
-                VIS.mmproj = pinned
-            except OSError as ex:
-                print(f"mg_server: --vis-pin failed ({ex}); the encoder reads the projector from its file", file=sys.stderr, flush=True)
-    threading.Thread(target=lambda: TOK.ids("", False), daemon=True).start()   # the tokenizer up before the first request
+    def _warm():
+        try:
+            TOK.ids("", False)
+            img_marker_tokens()
+        except Exception:
+            pass
+    threading.Thread(target=_warm, daemon=True).start()   # the tokenizer up before the first request
     if not A.no_webui:  # the Speed graphs' 1 s history, as in Strata's telemetry; --no-webui turns the whole monitor off
         threading.Thread(target=_monitor_loop, daemon=True).start()
     srv = ThreadingHTTPServer((A.host, A.port), H)
