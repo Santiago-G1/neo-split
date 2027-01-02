@@ -170,7 +170,6 @@ struct Card {
     int* dtok = nullptr;    // on the card: a token's position and first exchange count (graphs)
     int* htok = nullptr;    // page-locked: the same, copied to dtok at the start of every token
     cudaGraphExec_t g1 = nullptr;   // one token, captured at the first
-    float* dinbox = nullptr;        // reading's exchange: the other card's partials, XSLOTS x the largest chunk x N (f32)
     __half* part16 = nullptr;       // f16 exchange: this card's partial (f32 -> f16 before sending)
     __half* dinbox16 = nullptr;     // f16 exchange: the other card's partials, XSLOTS x the largest chunk x N (f16)
     cudaEvent_t evx[XSLOTS] = {};   // this card's copy of exchange k done (slot k % XSLOTS)
@@ -305,17 +304,17 @@ static void load_card(Model& M, int c) {
     for (int il = 0; il < NL; ++il) {
         Layer& L = K.L[(size_t) il];
         auto t = [&](const char* n) -> const q4e::GTensor& { return g.t("blk." + std::to_string(il) + "." + n); };
-        L.qkvg = up_cat(K, {{&t("attn_q.weight"), (int64_t) QC * c, QC}, {&t("attn_k.weight"), (int64_t) HD * c, HD},
-                            {&t("attn_v.weight"), (int64_t) HD * c, HD}, {&t("attn_gate.weight"), (int64_t) QC * c, QC}});
-        L.o = up_cols(K, t("attn_output.weight"), NBO * c, NBO);
-        L.gu = up_cat(K, {{&t("ffn_gate.weight"), (int64_t) FFC * c, FFC}, {&t("ffn_up.weight"), (int64_t) FFC * c, FFC}});
-        L.fd = up_cols(K, t("ffn_down.weight"), NBD * c, NBD);
         L.an = up_f32(K, t("attn_norm.weight"));
-        L.fn = up_f32(K, t("ffn_norm.weight"));
+        L.fd = up_cols(K, t("ffn_down.weight"), NBD * c, NBD);
+        L.gu = up_cat(K, {{&t("ffn_gate.weight"), (int64_t) FFC * c, FFC}, {&t("ffn_up.weight"), (int64_t) FFC * c, FFC}});
         L.pa = up_f32(K, t("post_attention_norm.weight"));
         L.pf = up_f32(K, t("post_ffw_norm.weight"));
+        L.fn = up_f32(K, t("ffn_norm.weight"));
+        L.o = up_cols(K, t("attn_output.weight"), NBO * c, NBO);
         L.qn = up_f32(K, t("attn_q_norm.weight"));
         L.kn = up_f32(K, t("attn_k_norm.weight"));
+        L.qkvg = up_cat(K, {{&t("attn_q.weight"), (int64_t) QC * c, QC}, {&t("attn_k.weight"), (int64_t) HD * c, HD},
+                            {&t("attn_v.weight"), (int64_t) HD * c, HD}, {&t("attn_gate.weight"), (int64_t) QC * c, QC}});
         L.swa = pat.empty() ? (il % 4 != 3) : pat[(size_t) il] != 0;
         L.q8 = !L.swa;
         L.cap = L.swa ? std::min(M.ctx, M.swa_window + M.tmax) : M.ctx;   // a ring on the window layers
@@ -347,7 +346,6 @@ static void load_card(Model& M, int c) {
     K.xa16 = halloc(K, (T + 128) * N), K.o16 = halloc(K, (T + 128) * QC), K.h16 = halloc(K, (T + 128) * FFC);   // + 128: k_gemm3 reads whole tiles
     K.embq = (uint8_t*) dalloc(K, (size_t) M.tmax * NBN * QB);
     K.dtok = (int*) dalloc(K, 64);
-    K.dinbox = falloc(K, (size_t) XSLOTS * T * N);
     K.part16 = halloc(K, (size_t) T * N);
     K.dinbox16 = halloc(K, (size_t) XSLOTS * T * N);
     {
@@ -356,11 +354,12 @@ static void load_card(Model& M, int c) {
         const int lr_env = env("MG_LR") ? std::atoi(env("MG_LR")) : 1;
         const int lastkv_env = env("MG_LASTKV") ? std::atoi(env("MG_LASTKV")) : 1;
         const int xdma_env = env("MG_XDMA") ? std::atoi(env("MG_XDMA")) : 1;
+        const int kvf_env = env("MG_KVF") ? std::atoi(env("MG_KVF")) : 1;
         const int nh_env = env("MG_NHALV") ? std::max(2, std::min(4, std::atoi(env("MG_NHALV")))) : 2;
-        if (fa_env == 3 && halves_env > 0 && lr_env && lastkv_env && xdma_env)
+        if (kvf_env && halves_env > 0 && lr_env && lastkv_env && xdma_env)
             for (int s = 0; s < nh_env; ++s)
                 for (int kv = 0; kv < 2; ++kv) K.kv16[s][kv] = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
-        if (fa_env == 3 && halves_env > 0 && lr_env && lastkv_env && xdma_env) {
+        if (kvf_env && halves_env > 0 && lr_env && lastkv_env && xdma_env) {
             const int cap = (M.ctx / 4) & ~127;
             if (cap >= 128 && K.kv16[0][0]) {
                 K.kvf_cap = cap;
